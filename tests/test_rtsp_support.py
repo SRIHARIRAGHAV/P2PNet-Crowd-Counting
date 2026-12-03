@@ -1,3 +1,4 @@
+import csv
 import json
 import os
 import sys
@@ -21,16 +22,21 @@ from predict_video import (
     automatic_display_size,
     draw_head_points,
     fit_frame_to_display,
+    ffmpeg_backend_available,
     load_model,
     map_points_to_display,
+    prepare_and_infer,
     parse_args,
     resolve_device,
     resolve_rtsp_source,
     rtsp_output_paths,
     valid_prediction_points,
+    validate_display_environment,
+    run_rtsp,
 )
 from inference.performance import ProcessResourceMonitor, RollingPerformance
 from inference.run_frames import image_tensor
+from inference.zones import create_config
 from models.p2pnet import AnchorPoints
 
 
@@ -186,6 +192,66 @@ class RtspSupportTests(unittest.TestCase):
                     resolve_rtsp_source(
                         type("Args", (), {"source": source, "source_env": ""})()
                     )
+
+    def test_percent_encoded_rtsp_credentials_are_accepted(self):
+        source = "rtsp://camera-user:p%40ss%3Aword@camera.local:554/live"
+        resolved = resolve_rtsp_source(
+            type("Args", (), {"source": source, "source_env": ""})()
+        )
+        self.assertEqual(resolved, source)
+
+    def test_display_preflight_requires_local_x_display(self):
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch(
+            "predict_video.cv2.currentUIFramework", return_value="QT"
+        ):
+            with self.assertRaisesRegex(RuntimeError, "DISPLAY is unset"):
+                validate_display_environment()
+
+    def test_display_preflight_accepts_gui_backend_and_display_variable(self):
+        with mock.patch.dict(os.environ, {"DISPLAY": ":0"}, clear=True), mock.patch(
+            "predict_video.cv2.currentUIFramework", return_value="QT"
+        ):
+            self.assertIsNone(validate_display_environment())
+
+    def test_display_preflight_rejects_missing_opencv_gui_backend(self):
+        with mock.patch.dict(os.environ, {"DISPLAY": ":0"}, clear=True), mock.patch(
+            "predict_video.cv2.currentUIFramework", return_value=""
+        ):
+            with self.assertRaisesRegex(RuntimeError, "no active GUI backend"):
+                validate_display_environment()
+
+    def test_ffmpeg_backend_is_available_in_installed_opencv(self):
+        self.assertTrue(ffmpeg_backend_available())
+
+    def test_prepare_and_infer_keeps_model_and_input_on_cpu(self):
+        class FixedPointModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.anchor = torch.nn.Parameter(torch.zeros(1))
+
+            def forward(self, samples):
+                self.assert_inference = torch.is_inference_mode_enabled()
+                self.input_device = samples.device
+                logits = torch.tensor(
+                    [[[0.0, 5.0]]], device=samples.device, dtype=samples.dtype
+                )
+                points = torch.tensor(
+                    [[[64.0, 64.0]]], device=samples.device, dtype=samples.dtype
+                )
+                return {"pred_logits": logits, "pred_points": points}
+
+        model = FixedPointModel().eval()
+        frame = np.zeros((128, 256, 3), dtype=np.uint8)
+        points, inference_ms, preprocessing_ms, postprocessing_ms = prepare_and_infer(
+            frame, model, threshold=0.5, max_long_edge=128
+        )
+        self.assertEqual(points.shape, (1, 2))
+        np.testing.assert_allclose(points[0], [128.0, 64.0])
+        self.assertTrue(model.assert_inference)
+        self.assertEqual(model.input_device.type, "cpu")
+        self.assertGreaterEqual(inference_ms, 0)
+        self.assertGreaterEqual(preprocessing_ms, 0)
+        self.assertGreaterEqual(postprocessing_ms, 0)
 
     def test_existing_rtsp_results_get_unique_paths_without_overwriting(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -377,6 +443,327 @@ class RtspSupportTests(unittest.TestCase):
         self.assertEqual(int(latest_frame[0, 0, 0]), len(frames) - 1)
         self.assertEqual(reader.reconnection_attempts, 1)
         self.assertEqual(status, "DISCONNECTED")
+        self.assertIn("FFmpeg could not open", reader.get_latest(0, timeout=0)[5])
+        self.assertEqual(reader.source_frame_size, (8, 8))
+        self.assertTrue(all(capture.released for capture in captures))
+
+    def test_latest_frame_reader_retries_corrupt_frames_and_stops(self):
+        captures = []
+        corrupt_frame = np.zeros((8, 8), dtype=np.uint8)
+
+        def capture_factory(source, backend, parameters):
+            capture = FakeCapture([corrupt_frame])
+            captures.append(capture)
+            return capture
+
+        reader = LatestFrameReader(
+            "rtsp://camera.local/live",
+            reconnect_interval=0,
+            max_reconnect_attempts=1,
+            open_timeout_ms=100,
+            read_timeout_ms=100,
+            capture_factory=capture_factory,
+        )
+        reader.start()
+        sequence, frame, _, status, finished, reason = reader.get_latest(
+            0, timeout=2
+        )
+        self.assertTrue(reader.stop())
+
+        self.assertEqual(sequence, 0)
+        self.assertIsNone(frame)
+        self.assertEqual(status, "DISCONNECTED")
+        self.assertTrue(finished)
+        self.assertIn("corrupt", reason)
+        self.assertEqual(reader.reconnection_attempts, 1)
+        self.assertTrue(all(capture.released for capture in captures))
+
+    def test_latest_frame_reader_surfaces_capture_exceptions_without_url(self):
+        source = "rtsp://camera-user:secret@camera.local/live"
+        captures = []
+
+        class RaisingCapture(FakeCapture):
+            def read(self):
+                raise RuntimeError("decoder failed for " + source)
+
+        def capture_factory(url, backend, parameters):
+            capture = RaisingCapture()
+            captures.append(capture)
+            return capture
+
+        reader = LatestFrameReader(
+            source,
+            reconnect_interval=0,
+            max_reconnect_attempts=1,
+            open_timeout_ms=100,
+            read_timeout_ms=100,
+            capture_factory=capture_factory,
+        )
+        reader.start()
+        _, _, _, status, finished, reason = reader.get_latest(0, timeout=2)
+        self.assertTrue(reader.stop())
+
+        self.assertEqual(status, "DISCONNECTED")
+        self.assertTrue(finished)
+        self.assertIn("RuntimeError", reason)
+        self.assertNotIn("secret", reason)
+        self.assertNotIn(source, reason)
+        self.assertTrue(all(capture.released for capture in captures))
+
+    def test_partial_rtsp_results_are_saved_and_failure_is_raised(self):
+        class FixedPointModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.anchor = torch.nn.Parameter(torch.zeros(1))
+
+            def forward(self, samples):
+                logits = torch.tensor(
+                    [[[0.0, 5.0]]], device=samples.device, dtype=samples.dtype
+                )
+                points = torch.tensor(
+                    [[[64.0, 64.0]]], device=samples.device, dtype=samples.dtype
+                )
+                return {"pred_logits": logits, "pred_points": points}
+
+        args = type(
+            "Args",
+            (),
+            {
+                "record": False,
+                "output": None,
+                "overwrite": False,
+                "reconnect_interval": 0,
+                "max_reconnect_attempts": 1,
+                "open_timeout_ms": 100,
+                "read_timeout_ms": 100,
+                "duration": 0,
+                "max_frames": 0,
+                "frame_skip": 1,
+                "threshold": 0.5,
+                "max_long_edge": 128,
+                "low_max_count": 20,
+                "moderate_max_count": 50,
+                "no_display": True,
+                "display_width": None,
+                "display_height": None,
+                "recording_fps": 15,
+                "checkpoint": Path("original_repo/weights/SHTechA.pth"),
+            },
+        )()
+        captures = []
+
+        def capture_factory(source, backend, parameters):
+            capture = FakeCapture(
+                [np.zeros((128, 128, 3), dtype=np.uint8)]
+                if not captures
+                else (),
+                opened=not captures,
+            )
+            captures.append(capture)
+            return capture
+
+        with mock.patch.dict(os.environ):
+            os.environ.pop("OPENCV_FFMPEG_CAPTURE_OPTIONS", None)
+            with tempfile.TemporaryDirectory() as temporary:
+                with mock.patch("predict_video.MODEL_ROOT", Path(temporary)):
+                    with self.assertRaisesRegex(
+                        RuntimeError,
+                        "partial CSV and summary",
+                    ):
+                        run_rtsp(
+                            args,
+                            FixedPointModel().eval(),
+                            "rtsp://camera-user:secret@camera.local/live",
+                            capture_factory=capture_factory,
+                        )
+
+                self.assertEqual(
+                    os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"],
+                    "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay",
+                )
+                summary_path = Path(temporary) / "outputs" / "rtsp" / (
+                    "rtsp_video_summary.json"
+                )
+                summary = json.loads(summary_path.read_text(encoding="utf-8"))
+                self.assertEqual(summary["total_processed_frames"], 1)
+                self.assertEqual(summary["source_frame_size"], [128, 128])
+                self.assertIn(
+                    "FFmpeg could not open",
+                    summary["stream_failure_reason"],
+                )
+                self.assertNotIn("secret", json.dumps(summary))
+                self.assertTrue(
+                    (
+                        Path(temporary)
+                        / "outputs"
+                        / "rtsp"
+                        / "rtsp_frame_counts.csv"
+                    ).is_file()
+                )
+        self.assertTrue(all(capture.released for capture in captures))
+
+    def test_pressing_q_stops_rtsp_and_releases_capture(self):
+        class FixedPointModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.anchor = torch.nn.Parameter(torch.zeros(1))
+
+            def forward(self, samples):
+                logits = torch.tensor(
+                    [[[0.0, 5.0]]], device=samples.device, dtype=samples.dtype
+                )
+                points = torch.tensor(
+                    [[[64.0, 64.0]]], device=samples.device, dtype=samples.dtype
+                )
+                return {"pred_logits": logits, "pred_points": points}
+
+        class ContinuousCapture(FakeCapture):
+            def read(self):
+                time.sleep(0.01)
+                return True, np.zeros((128, 128, 3), dtype=np.uint8)
+
+        args = type(
+            "Args",
+            (),
+            {
+                "record": False,
+                "output": None,
+                "overwrite": False,
+                "reconnect_interval": 0,
+                "max_reconnect_attempts": 1,
+                "open_timeout_ms": 100,
+                "read_timeout_ms": 100,
+                "duration": 0,
+                "max_frames": 0,
+                "frame_skip": 1,
+                "threshold": 0.5,
+                "max_long_edge": 128,
+                "low_max_count": 20,
+                "moderate_max_count": 50,
+                "no_display": False,
+                "display_width": 128,
+                "display_height": 128,
+                "recording_fps": 15,
+                "checkpoint": Path("original_repo/weights/SHTechA.pth"),
+            },
+        )()
+        captures = []
+
+        def capture_factory(source, backend, parameters):
+            capture = ContinuousCapture()
+            captures.append(capture)
+            return capture
+
+        with tempfile.TemporaryDirectory() as temporary:
+            with (
+                mock.patch("predict_video.MODEL_ROOT", Path(temporary)),
+                mock.patch("predict_video.cv2.namedWindow"),
+                mock.patch("predict_video.cv2.resizeWindow"),
+                mock.patch("predict_video.cv2.imshow"),
+                mock.patch("predict_video.cv2.waitKey", return_value=ord("q")),
+                mock.patch("predict_video.cv2.destroyAllWindows") as destroy,
+                mock.patch("predict_video.live_window_size", return_value=(128, 128)),
+            ):
+                run_rtsp(
+                    args,
+                    FixedPointModel().eval(),
+                    "rtsp://camera.local/live",
+                    capture_factory=capture_factory,
+                )
+
+            summary_path = (
+                Path(temporary) / "outputs" / "rtsp" / "rtsp_video_summary.json"
+            )
+            summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            self.assertTrue(summary["interrupted_by_user"])
+            self.assertIsNone(summary["stream_failure_reason"])
+            destroy.assert_called()
+        self.assertTrue(captures)
+        self.assertTrue(all(capture.released for capture in captures))
+
+    def test_rtsp_publishes_zone_medians_and_consistent_total(self):
+        class FixedPointModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.anchor = torch.nn.Parameter(torch.zeros(1))
+
+            def forward(self, samples):
+                logits = torch.tensor(
+                    [[[0.0, 5.0]]], device=samples.device, dtype=samples.dtype
+                )
+                points = torch.tensor(
+                    [[[64.0, 64.0]]], device=samples.device, dtype=samples.dtype
+                )
+                return {"pred_logits": logits, "pred_points": points}
+
+        args = type(
+            "Args",
+            (),
+            {
+                "record": False,
+                "output": None,
+                "overwrite": False,
+                "reconnect_interval": 0,
+                "max_reconnect_attempts": 1,
+                "open_timeout_ms": 100,
+                "read_timeout_ms": 100,
+                "duration": 0,
+                "max_frames": 1,
+                "frame_skip": 1,
+                "threshold": 0.5,
+                "max_long_edge": 128,
+                "low_max_count": 20,
+                "moderate_max_count": 50,
+                "no_display": True,
+                "display_width": None,
+                "display_height": None,
+                "recording_fps": 15,
+                "checkpoint": Path("original_repo/weights/SHTechA.pth"),
+            },
+        )()
+        frame = np.zeros((128, 128, 3), dtype=np.uint8)
+        config = create_config("entry-camera", frame)
+        config["zones"] = [{
+            "name": "Entry",
+            "polygon": [[0, 0], [1, 0], [1, 1], [0, 1]],
+            "capacity": 10,
+            "category": None,
+            "thresholds": {"low_max": 0.5, "medium_max": 0.8},
+        }]
+        args.zone_config = config
+        captures = []
+
+        def capture_factory(source, backend, parameters):
+            capture = (
+                FakeCapture([frame], delay=0.01)
+                if not captures
+                else FakeCapture(opened=False)
+            )
+            captures.append(capture)
+            return capture
+
+        with tempfile.TemporaryDirectory() as temporary:
+            with mock.patch("predict_video.MODEL_ROOT", Path(temporary)), mock.patch(
+                "predict_video.DEFAULT_WINDOW_SECONDS", 0.001
+            ):
+                run_rtsp(
+                    args,
+                    FixedPointModel().eval(),
+                    "rtsp://camera.local/live",
+                    capture_factory=capture_factory,
+                )
+
+            summary_path = Path(temporary) / "outputs" / "rtsp" / "rtsp_video_summary.json"
+            csv_path = Path(temporary) / "outputs" / "rtsp" / "rtsp_frame_counts.csv"
+            summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            self.assertEqual(summary["zone_occupancy"], {"Entry": 1})
+            self.assertEqual(summary["total_occupancy"], 1)
+            self.assertEqual(sum(summary["zone_occupancy"].values()), summary["total_occupancy"])
+            self.assertEqual(summary["zone_occupancy_updates"][-1]["sample_count"], 1)
+            with csv_path.open(encoding="utf-8", newline="") as result_file:
+                row = next(csv.DictReader(result_file))
+            self.assertEqual(json.loads(row["zone_occupancy_json"]), {"Entry": 1})
+            self.assertIn("published_zone_occupancy_json", row)
         self.assertTrue(all(capture.released for capture in captures))
 
     def test_valid_point_filter_matches_drawable_points(self):

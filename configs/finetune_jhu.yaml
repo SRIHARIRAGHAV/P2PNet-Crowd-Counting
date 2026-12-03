@@ -1,0 +1,27 @@
+model:
+  architecture: P2PNet
+  pretrained_checkpoint: original_repo/weights/SHTechA.pth
+
+dataset:
+  root: /home/prodisyn_innovations/hari/P2PNet-Selected-Model/dataset/JHU-CROWD++
+  annotation_policy: exclude_out_of_bounds
+
+training:
+  epochs: 100
+  batch_size: 8
+  workers: 4
+  optimizer: adam
+  learning_rate: 0.00001
+  backbone_learning_rate: 0.000001
+  device: cuda
+
+validation:
+  tile_size: 1024
+  overlap: 128
+
+output:
+  directory: outputs/finetuning_jhu/run02
+
+runtime:
+  amp: false
+  seed: 42

@@ -1,6 +1,7 @@
 import argparse
 import csv
 import ctypes
+import hashlib
 import json
 import math
 import os
@@ -30,6 +31,15 @@ from inference.performance import (
     ProcessResourceMonitor,
     RollingPerformance,
     RunningStats,
+)
+from inference.zones import (
+    AsyncWindowMedianAggregator,
+    DEFAULT_WINDOW_SECONDS,
+    check_frame_compatibility,
+    load_camera_config,
+    occupancy_details,
+    ZoneAssigner,
+    zone_overlaps,
 )
 from models import build_model
 
@@ -64,7 +74,13 @@ def parse_args(argv=None):
         default=MODEL_ROOT / "dataset" / "video" / "park_video.mp4",
         help="Input video (defaults to the project park sample).",
     )
-    parser.add_argument("--source", help="RTSP/RTSPS URL; credentials are never logged.")
+    parser.add_argument(
+        "--source",
+        help=(
+            "RTSP/RTSPS URL; prefer --source-env for credentials to avoid "
+            "command-line/process-list exposure."
+        ),
+    )
     parser.add_argument(
         "--source-env",
         default="P2PNET_RTSP_URL",
@@ -99,6 +115,21 @@ def parse_args(argv=None):
         help="Use channels-last tensors on CPU; benchmark before enabling.",
     )
     parser.add_argument("--frame-skip", type=int, default=1)
+    parser.add_argument(
+        "--camera-id",
+        help="Camera configuration identifier; defaults to a stable source-derived identifier.",
+    )
+    parser.add_argument(
+        "--zone-config-dir",
+        type=Path,
+        default=MODEL_ROOT / "configs" / "cameras",
+        help="Directory containing camera-specific zone JSON files.",
+    )
+    parser.add_argument(
+        "--hide-zone-overlay",
+        action="store_true",
+        help="Hide zone annotations while keeping occupancy calculation enabled.",
+    )
     parser.add_argument("--low-max-count", type=int, default=20)
     parser.add_argument("--moderate-max-count", type=int, default=50)
     parser.add_argument("--duration", type=float, default=0.0)
@@ -149,6 +180,7 @@ def parse_args(argv=None):
         "no_display",
         "overwrite",
         "channels_last",
+        "hide_zone_overlay",
     }
     defaults = {}
     for key, value in config_values.items():
@@ -195,6 +227,62 @@ def status_for_count(count, low_max_count, moderate_max_count):
     if count <= moderate_max_count:
         return "MODERATE"
     return "HIGH"
+
+
+def camera_identifier_for(args, source=None):
+    if args.camera_id:
+        return args.camera_id
+    if args.mode == "rtsp":
+        source = source or ""
+        parsed = urlsplit(source)
+        safe_source = f"{parsed.hostname or ''}:{parsed.port or ''}{parsed.path}"
+        digest = hashlib.sha256(safe_source.encode("utf-8")).hexdigest()[:16]
+        return f"rtsp-auto-{digest}"
+    return f"video:{Path(args.input).resolve()}"
+
+
+def warn_if_camera_frame_changed(config, frame):
+    for warning in check_frame_compatibility(config, frame):
+        print(f"WARNING: {warning}")
+
+
+def seconds_until_zone_update(timestamp, window_start, window_seconds):
+    elapsed = max(0.0, float(timestamp) - float(window_start))
+    remainder = elapsed % window_seconds
+    return window_seconds - remainder if remainder else window_seconds
+
+
+def load_zone_config_for_source(args, source=None):
+    args.camera_id = camera_identifier_for(args, source)
+    args.zone_config = load_camera_config(args.zone_config_dir, args.camera_id)
+    if args.zone_config is None:
+        print(
+            f"No saved zones for camera '{args.camera_id}'. "
+            "Run annotate_zones.py with this camera identifier to create them."
+        )
+    else:
+        print(
+            f"Loaded {len(args.zone_config['zones'])} zone(s) for camera "
+            f"'{args.camera_id}'."
+        )
+        overlaps = zone_overlaps(args.zone_config)
+        if overlaps:
+            print(
+                "WARNING: saved zones overlap; first matching zone in "
+                "configuration order receives each prediction: "
+                + ", ".join(f"{first} / {second}" for first, second in overlaps)
+            )
+        if args.zone_config.get("ground_calibration") is None:
+            print(
+                "WARNING: occupancy uses image-coordinate polygons and P2PNet "
+                "head points; ground-level assignment is approximate."
+            )
+        else:
+            print(
+                "WARNING: the homography maps estimated person reference points; "
+                "P2PNet does not predict footpoints."
+            )
+    return args.zone_config
 
 
 def timestamp_for_frame(frame_index, fps):
@@ -315,19 +403,26 @@ def prepare_and_infer(frame, model, threshold, max_long_edge):
         samples = samples.contiguous(memory_format=torch.channels_last)
     preprocessing_ms = (time.perf_counter() - preprocessing_started) * 1000.0
     if device.type == "cuda":
-        torch.cuda.synchronize(device)
-    inference_started = time.perf_counter()
+        inference_started = torch.cuda.Event(enable_timing=True)
+        inference_finished = torch.cuda.Event(enable_timing=True)
+        inference_started.record()
+    else:
+        inference_started = time.perf_counter()
     with torch.inference_mode():
         outputs = model(samples)
     if device.type == "cuda":
-        torch.cuda.synchronize(device)
-    inference_ms = (time.perf_counter() - inference_started) * 1000.0
+        inference_finished.record()
     postprocessing_started = time.perf_counter()
     points = valid_prediction_points(
         outputs,
         threshold,
         (original_width, original_height),
         (resized_width, resized_height),
+    )
+    inference_ms = (
+        inference_started.elapsed_time(inference_finished)
+        if device.type == "cuda"
+        else (time.perf_counter() - inference_started) * 1000.0
     )
     postprocessing_ms = (time.perf_counter() - postprocessing_started) * 1000.0
     return points, inference_ms, preprocessing_ms, postprocessing_ms
@@ -444,6 +539,40 @@ def resolve_rtsp_source(args):
     return source
 
 
+def validate_display_environment():
+    if not hasattr(cv2, "namedWindow") or not hasattr(cv2, "imshow"):
+        raise RuntimeError(
+            "This OpenCV build does not provide GUI display functions. "
+            "Install the project's GUI-enabled opencv-python dependency."
+        )
+    framework = (
+        cv2.currentUIFramework()
+        if hasattr(cv2, "currentUIFramework")
+        else None
+    )
+    if framework == "":
+        raise RuntimeError(
+            "OpenCV has no active GUI backend; this build cannot create a video window."
+        )
+    if not os.environ.get("DISPLAY"):
+        raise RuntimeError(
+            "RTSP display requested, but DISPLAY is unset. Open a terminal in the "
+            "local Ubuntu desktop session (X11/XWayland) or pass --no-display. "
+            "X11 forwarding is not configured by this application."
+        )
+
+
+def _is_valid_rtsp_frame(frame):
+    return (
+        isinstance(frame, np.ndarray)
+        and frame.dtype == np.uint8
+        and frame.ndim == 3
+        and frame.shape[2] == 3
+        and frame.shape[0] > 0
+        and frame.shape[1] > 0
+    )
+
+
 class LatestFrameReader:
     """Keep only the newest decoded frame; inference never accumulates a backlog."""
 
@@ -475,8 +604,10 @@ class LatestFrameReader:
         self._status = "CONNECTING"
         self._finished = False
         self._failure_reason = None
+        self._last_capture_failure = None
         self._reconnection_attempts = 0
         self._source_fps = 0.0
+        self._source_frame_size = None
 
     def _open_capture(self, source, backend, parameters):
         return cv2.VideoCapture(source, backend, parameters)
@@ -514,6 +645,11 @@ class LatestFrameReader:
         with self._condition:
             return self._source_fps
 
+    @property
+    def source_frame_size(self):
+        with self._condition:
+            return self._source_frame_size
+
     def stop(self):
         self._stop_event.set()
         with self._condition:
@@ -529,6 +665,12 @@ class LatestFrameReader:
             self._status = status
             self._condition.notify_all()
 
+    def _record_capture_failure(self, reason):
+        with self._condition:
+            self._last_capture_failure = reason
+            self._status = "RECONNECTING"
+            self._condition.notify_all()
+
     def _read_loop(self):
         connection_attempted = False
         try:
@@ -540,11 +682,16 @@ class LatestFrameReader:
                             >= self._max_reconnect_attempts
                         ):
                             self._status = "DISCONNECTED"
+                            details = self._last_capture_failure or (
+                                "the stream did not produce a usable frame"
+                            )
                             self._failure_reason = (
-                                "RTSP connection failed after "
+                                "RTSP connection/decode failed after "
                                 f"{self._reconnection_attempts} reconnection "
-                                "attempts. Check the URL, credentials, camera "
-                                "availability, and stream codec."
+                                "attempts: "
+                                f"{details} Check the URL, percent-encoded "
+                                "credentials, camera availability, and stream "
+                                "codec. The source URL was not logged."
                             )
                             self._finished = True
                             self._condition.notify_all()
@@ -570,7 +717,9 @@ class LatestFrameReader:
                         parameters,
                     )
                     if not capture.isOpened():
-                        self._set_status("RECONNECTING")
+                        self._record_capture_failure(
+                            "FFmpeg could not open the RTSP stream."
+                        )
                         continue
 
                     if hasattr(cv2, "CAP_PROP_BUFFERSIZE"):
@@ -579,25 +728,48 @@ class LatestFrameReader:
                     with self._condition:
                         if math.isfinite(reported_fps) and reported_fps > 0:
                             self._source_fps = reported_fps
+                        self._last_capture_failure = None
                         self._status = "CONNECTED"
                         self._condition.notify_all()
 
                     while not self._stop_event.is_set():
                         ok, frame = capture.read()
-                        if not ok or frame is None or frame.size == 0:
-                            self._set_status("RECONNECTING")
+                        if not ok:
+                            self._record_capture_failure(
+                                "FFmpeg read timed out or the stream stopped."
+                            )
+                            break
+                        if not _is_valid_rtsp_frame(frame):
+                            self._record_capture_failure(
+                                "FFmpeg returned an empty, corrupt, or unsupported "
+                                "frame (expected 8-bit, three-channel video)."
+                            )
                             break
                         with self._condition:
                             self._sequence += 1
                             self._frame = frame.copy()
+                            self._source_frame_size = (
+                                int(frame.shape[1]),
+                                int(frame.shape[0]),
+                            )
                             self._frame_timestamp = time.time()
                             self._status = "CONNECTED"
                             self._condition.notify_all()
-                except cv2.error:
-                    self._set_status("RECONNECTING")
+                except Exception as error:
+                    self._record_capture_failure(
+                        "OpenCV/FFmpeg capture raised {}. The source URL was not "
+                        "logged.".format(type(error).__name__)
+                    )
                 finally:
                     if capture is not None:
-                        capture.release()
+                        try:
+                            capture.release()
+                        except Exception as error:
+                            self._record_capture_failure(
+                                "Capture cleanup raised {}.".format(
+                                    type(error).__name__
+                                )
+                            )
         finally:
             with self._condition:
                 if self._stop_event.is_set():
@@ -618,6 +790,92 @@ def draw_head_points(frame, points):
         )
         cv2.circle(frame, center, radius + 1, (255, 255, 255), 1, cv2.LINE_AA)
         cv2.circle(frame, center, radius, (0, 0, 255), -1, cv2.LINE_AA)
+
+
+def draw_zone_overlay(
+    frame,
+    config,
+    published_counts,
+    last_update,
+    seconds_until_update,
+):
+    height, width = frame.shape[:2]
+    zone_counts = (
+        published_counts["zone_counts"]
+        if published_counts is not None
+        else {zone["name"]: 0 for zone in config["zones"]}
+    )
+    details = occupancy_details(zone_counts, config)
+    colors = (
+        (40, 220, 40),
+        (255, 170, 30),
+        (220, 80, 240),
+        (30, 210, 230),
+        (255, 90, 90),
+        (180, 220, 255),
+    )
+    for index, zone in enumerate(config["zones"]):
+        color = colors[index % len(colors)]
+        polygon = np.asarray(
+            [
+                (round(x * width), round(y * height))
+                for x, y in zone["polygon"]
+            ],
+            dtype=np.int32,
+        )
+        cv2.polylines(frame, [polygon], True, color, 2, cv2.LINE_AA)
+        center = np.mean(polygon, axis=0).astype(int)
+        info = details[zone["name"]]
+        label = (
+            f"{zone['name']}: {info['count']}/{info['capacity']} "
+            f"({info['percentage']:.0f}%) {info['status']}"
+        )
+        anchor = (int(np.clip(center[0], 0, max(0, width - 1))), int(np.clip(center[1], 0, max(0, height - 1))))
+        text_size = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)[0]
+        left = min(max(0, anchor[0]), max(0, width - text_size[0] - 8))
+        top = min(max(20, anchor[1]), max(20, height - 8))
+        cv2.rectangle(frame, (left, top - 20), (min(width - 1, left + text_size[0] + 8), top + 5), (20, 20, 20), -1)
+        cv2.putText(frame, label, (left + 4, top), cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 2, cv2.LINE_AA)
+    for exclusion in config.get("exclusion_regions", []):
+        polygon = np.asarray(
+            [
+                (round(x * width), round(y * height))
+                for x, y in exclusion["polygon"]
+            ],
+            dtype=np.int32,
+        )
+        cv2.polylines(frame, [polygon], True, (0, 0, 255), 2, cv2.LINE_AA)
+    if config.get("floor_boundary") is not None:
+        polygon = np.asarray(
+            [
+                (round(x * width), round(y * height))
+                for x, y in config["floor_boundary"]
+            ],
+            dtype=np.int32,
+        )
+        cv2.polylines(frame, [polygon], True, (255, 255, 0), 2, cv2.LINE_AA)
+
+    total = published_counts["total"] if published_counts is not None else 0
+    update_label = last_update or "waiting for first window"
+    text = (
+        f"ZONE TOTAL: {total}  |  UPDATED: {update_label}  |  "
+        f"NEXT 4s UPDATE: {seconds_until_update:.1f}s"
+    )
+    scale = max(0.42, min(0.68, width / 1600.0))
+    origin = (8, max(20, height - 14))
+    cv2.putText(frame, text, origin, cv2.FONT_HERSHEY_SIMPLEX, scale, (255, 255, 255), 4, cv2.LINE_AA)
+    cv2.putText(frame, text, origin, cv2.FONT_HERSHEY_SIMPLEX, scale, (20, 20, 20), 1, cv2.LINE_AA)
+    if config.get("ground_calibration") is None:
+        cv2.putText(
+            frame,
+            "IMAGE-COORDINATE APPROXIMATION (NO GROUND CALIBRATION)",
+            (8, max(18, height - 40)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            max(0.4, scale * 0.8),
+            (0, 220, 255),
+            2,
+            cv2.LINE_AA,
+        )
 
 
 def draw_overlay(
@@ -710,7 +968,27 @@ def draw_live_overlay(
             1,
         ),
         (
+            f"SUSTAINED INFERENCE FPS: {performance.get('inference_throughput_fps', 0.0):.2f}",
+            (255, 255, 255),
+            1,
+        ),
+        (
             f"PROCESSING FPS: {performance.get('processing_fps', processing_fps):.2f}",
+            (255, 255, 255),
+            1,
+        ),
+        (
+            f"DISPLAY FPS: {performance.get('display_fps', 0.0):.2f}",
+            (255, 255, 255),
+            1,
+        ),
+        (
+            f"END-TO-END LATENCY: {performance.get('end_to_end_latency_ms', 0.0):.1f} ms",
+            (255, 255, 255),
+            1,
+        ),
+        (
+            f"DISPLAY: {performance.get('display_ms', 0.0):.1f} ms",
             (255, 255, 255),
             1,
         ),
@@ -912,6 +1190,8 @@ def run_rtsp(args, model, source, capture_factory=None):
     preprocessing_stats = RunningStats()
     postprocessing_stats = RunningStats()
     processing_stats = RunningStats()
+    end_to_end_latency_stats = RunningStats()
+    display_stats = RunningStats()
     cpu_stats = RunningStats()
     rolling_performance = RollingPerformance()
     resource_monitor = ProcessResourceMonitor()
@@ -930,14 +1210,43 @@ def run_rtsp(args, model, source, capture_factory=None):
     last_preprocessing_ms = 0.0
     last_postprocessing_ms = 0.0
     last_processing_fps = 0.0
+    last_display_ms = 0.0
+    last_end_to_end_latency_ms = 0.0
     last_performance = rolling_performance.snapshot()
     last_camera_status = "CONNECTING"
+    zone_config = getattr(args, "zone_config", None)
+    zone_aggregator = None
+    zone_assigner = ZoneAssigner(zone_config) if zone_config is not None else None
+    last_zone_publication = None
+    last_zone_update = None
+    zone_occupancy_updates = []
+    zone_checked_size = None
     display_size = None
     display_window_created = False
     failure_reason = None
+    first_frame_logged = False
     started = time.monotonic()
     interrupted = False
     completed = False
+    if zone_config is not None:
+        zone_aggregator = AsyncWindowMedianAggregator(
+            [zone["name"] for zone in zone_config["zones"]],
+            DEFAULT_WINDOW_SECONDS,
+            start_time=started,
+        )
+
+    def update_zone_publication(publication):
+        nonlocal last_zone_publication, last_zone_update
+        if publication is not None:
+            last_zone_publication = publication
+            last_zone_update = datetime.now().astimezone().strftime("%H:%M:%S")
+            zone_occupancy_updates.append({
+                "updated_at": last_zone_update,
+                "zone_counts": publication["zone_counts"],
+                "total": publication["total"],
+                "sample_count": publication["sample_count"],
+            })
+
     reader.start()
     try:
         with temporary_csv.open("w", newline="", encoding="utf-8") as csv_file:
@@ -953,10 +1262,18 @@ def run_rtsp(args, model, source, capture_factory=None):
                     "postprocessing_time_ms",
                     "total_processing_time_ms",
                     "inference_fps",
+                    "inference_throughput_fps",
                     "processing_fps",
+                    "display_fps",
+                    "end_to_end_latency_ms",
                     "cpu_percent",
                     "memory_mb",
                     "camera_connection_status",
+                    "zone_occupancy_json",
+                    "total_occupancy",
+                    "published_zone_occupancy_json",
+                    "published_total_occupancy",
+                    "occupancy_window_published",
                 ],
             )
             csv_writer.writeheader()
@@ -967,6 +1284,7 @@ def run_rtsp(args, model, source, capture_factory=None):
                         break
                     if args.max_frames and processed_frames >= args.max_frames:
                         break
+                    zone_published_this_frame = False
 
                     (
                         sequence,
@@ -976,6 +1294,13 @@ def run_rtsp(args, model, source, capture_factory=None):
                         reader_finished,
                         failure_reason,
                     ) = reader.get_latest(last_sequence, timeout=0.05)
+                    if zone_aggregator is not None:
+                        zone_publication = zone_aggregator.last_published
+                        if zone_publication != last_zone_publication:
+                            update_zone_publication(zone_publication)
+                            zone_published_this_frame = zone_publication is not None
+                    else:
+                        zone_publication = None
                     if sequence > last_sequence:
                         last_sequence = sequence
                     last_camera_status = camera_status
@@ -986,6 +1311,21 @@ def run_rtsp(args, model, source, capture_factory=None):
                     )
                     if selected:
                         processing_started = time.perf_counter()
+                        if zone_config is not None and zone_checked_size != frame.shape[:2]:
+                            warn_if_camera_frame_changed(zone_config, frame)
+                            zone_checked_size = frame.shape[:2]
+                        if not first_frame_logged:
+                            source_fps = reader.source_fps
+                            fps_text = (
+                                "{:.2f} FPS".format(source_fps)
+                                if source_fps > 0
+                                else "FPS unavailable"
+                            )
+                            print(
+                                "RTSP stream decoded: "
+                                f"{frame.shape[1]}x{frame.shape[0]}, {fps_text}."
+                            )
+                            first_frame_logged = True
                         (
                             last_points,
                             last_inference_ms,
@@ -997,6 +1337,19 @@ def run_rtsp(args, model, source, capture_factory=None):
                             args.threshold,
                             args.max_long_edge,
                         )
+                        last_end_to_end_latency_ms = max(
+                            0.0,
+                            (time.time() - captured_at) * 1000.0,
+                        )
+                        zone_counts = None
+                        if zone_config is not None:
+                            zone_counts = zone_assigner.assign(
+                                last_points,
+                                frame.shape[1],
+                                frame.shape[0],
+                                frame=frame,
+                            )
+                            zone_aggregator.submit(zone_counts, time.monotonic())
                         frame_number = sequence
                         last_frame_number = frame_number
                         last_timestamp = datetime.fromtimestamp(
@@ -1052,8 +1405,28 @@ def run_rtsp(args, model, source, capture_factory=None):
                                 **last_performance,
                                 **latest_resources,
                                 "processed_frames": processed_frames,
+                                "display_ms": last_display_ms,
+                                "display_fps": (
+                                    display_stats.count + 1
+                                ) / max(time.monotonic() - started, 1e-9),
+                                "inference_throughput_fps": (
+                                    processed_frames + 1
+                                ) / max(time.monotonic() - started, 1e-9),
+                                "end_to_end_latency_ms": last_end_to_end_latency_ms,
                             },
                         )
+                        if zone_config is not None and not getattr(args, "hide_zone_overlay", False):
+                            draw_zone_overlay(
+                                frame,
+                                zone_config,
+                                last_zone_publication,
+                                last_zone_update,
+                                seconds_until_zone_update(
+                                    time.monotonic(),
+                                    started,
+                                    DEFAULT_WINDOW_SECONDS,
+                                ),
+                            )
                         if writer is not None:
                             writer.write(frame)
 
@@ -1067,6 +1440,7 @@ def run_rtsp(args, model, source, capture_factory=None):
                         preprocessing_stats.add(last_preprocessing_ms)
                         postprocessing_stats.add(last_postprocessing_ms)
                         processing_stats.add(processing_ms)
+                        end_to_end_latency_stats.add(last_end_to_end_latency_ms)
                         processed_frames += 1
                         rolling_performance.add(
                             last_preprocessing_ms,
@@ -1095,10 +1469,41 @@ def run_rtsp(args, model, source, capture_factory=None):
                             "inference_fps": (
                                 f"{last_performance['inference_fps']:.3f}"
                             ),
+                            "inference_throughput_fps": (
+                                f"{processed_frames / max(time.monotonic() - started, 1e-9):.3f}"
+                            ),
                             "processing_fps": f"{last_processing_fps:.3f}",
+                            "display_fps": (
+                                f"{display_stats.count / max(time.monotonic() - started, 1e-9):.3f}"
+                            ),
+                            "end_to_end_latency_ms": (
+                                f"{last_end_to_end_latency_ms:.3f}"
+                            ),
                             "cpu_percent": f"{latest_resources['cpu_percent']:.1f}",
                             "memory_mb": f"{latest_resources['memory_mb']:.1f}",
                             "camera_connection_status": camera_status,
+                            "zone_occupancy_json": (
+                                json.dumps(zone_counts, separators=(",", ":"))
+                                if zone_counts is not None
+                                else ""
+                            ),
+                            "total_occupancy": (
+                                sum(zone_counts.values()) if zone_counts is not None else ""
+                            ),
+                            "published_zone_occupancy_json": (
+                                json.dumps(
+                                    last_zone_publication["zone_counts"],
+                                    separators=(",", ":"),
+                                )
+                                if last_zone_publication is not None
+                                else ""
+                            ),
+                            "published_total_occupancy": (
+                                last_zone_publication["total"]
+                                if last_zone_publication is not None
+                                else ""
+                            ),
+                            "occupancy_window_published": zone_published_this_frame,
                         })
                         print(
                             f"Frame {frame_number}: {len(last_points)} people, "
@@ -1110,6 +1515,7 @@ def run_rtsp(args, model, source, capture_factory=None):
                         )
 
                     if not args.no_display and last_frame is not None:
+                        display_started = time.perf_counter()
                         if not display_window_created:
                             if args.display_width is None:
                                 display_size = automatic_display_size(
@@ -1163,10 +1569,36 @@ def run_rtsp(args, model, source, capture_factory=None):
                                 **last_performance,
                                 **latest_resources,
                                 "processed_frames": processed_frames,
+                                "display_ms": last_display_ms,
+                                "display_fps": (
+                                    display_stats.count + 1
+                                ) / max(time.monotonic() - started, 1e-9),
+                                "inference_throughput_fps": (
+                                    processed_frames
+                                ) / max(time.monotonic() - started, 1e-9),
+                                "end_to_end_latency_ms": last_end_to_end_latency_ms,
                             },
                         )
+                        if zone_config is not None and not getattr(args, "hide_zone_overlay", False):
+                            draw_zone_overlay(
+                                display_frame,
+                                zone_config,
+                                last_zone_publication,
+                                last_zone_update,
+                                seconds_until_zone_update(
+                                    time.monotonic(),
+                                    started,
+                                    DEFAULT_WINDOW_SECONDS,
+                                ),
+                            )
                         cv2.imshow(LIVE_WINDOW_NAME, display_frame)
-                        if cv2.waitKey(1) & 0xFF == ord("q"):
+                        display_key = cv2.waitKey(1) & 0xFF
+                        last_display_ms = (
+                            time.perf_counter() - display_started
+                        ) * 1000.0
+                        display_stats.add(last_display_ms)
+                        if display_key == ord("q"):
+                            interrupted = True
                             break
 
                     if reader_finished:
@@ -1181,6 +1613,8 @@ def run_rtsp(args, model, source, capture_factory=None):
         if writer is not None:
             writer.release()
             writer = None
+        if zone_aggregator is not None:
+            update_zone_publication(zone_aggregator.close())
         if not stopped:
             raise RuntimeError(
                 "RTSP frame reader did not stop within its configured timeouts."
@@ -1204,6 +1638,34 @@ def run_rtsp(args, model, source, capture_factory=None):
             "average_preprocessing_time_ms": preprocessing_stats.mean,
             "average_postprocessing_time_ms": postprocessing_stats.mean,
             "average_total_processing_time_ms": processing_stats.mean,
+            "average_display_time_ms": (
+                display_stats.mean if display_stats.count else None
+            ),
+            "display_fps": (
+                display_stats.count / monitoring_duration
+                if display_stats.count and monitoring_duration > 0
+                else 0.0
+            ),
+            "average_end_to_end_latency_ms": (
+                end_to_end_latency_stats.mean
+                if end_to_end_latency_stats.count
+                else None
+            ),
+            "maximum_end_to_end_latency_ms": (
+                end_to_end_latency_stats.maximum
+                if end_to_end_latency_stats.count
+                else None
+            ),
+            "average_display_updates_per_second": (
+                display_stats.count / monitoring_duration
+                if display_stats.count and monitoring_duration > 0
+                else 0.0
+            ),
+            "average_display_fps": (
+                display_stats.count / monitoring_duration
+                if display_stats.count and monitoring_duration > 0
+                else 0.0
+            ),
             "average_processing_fps": (
                 processed_frames * 1000.0 / processing_stats.total
                 if processing_stats.total > 0
@@ -1219,6 +1681,11 @@ def run_rtsp(args, model, source, capture_factory=None):
                 if inference_stats.total > 0
                 else 0.0
             ),
+            "average_inference_throughput_fps": (
+                processed_frames / monitoring_duration
+                if monitoring_duration > 0
+                else 0.0
+            ),
             "rolling_window_frames": 30,
             "final_rolling_performance": last_performance,
             "average_cpu_percent": cpu_stats.mean,
@@ -1228,6 +1695,12 @@ def run_rtsp(args, model, source, capture_factory=None):
             "reconnection_attempts": reader.reconnection_attempts,
             "final_camera_status": last_camera_status,
             "source_fps_reported": reader.source_fps or None,
+            "source_frame_size": (
+                list(reader.source_frame_size)
+                if reader.source_frame_size is not None
+                else None
+            ),
+            "stream_failure_reason": failure_reason,
             "frame_skip": args.frame_skip,
             "confidence_threshold": args.threshold,
             "crowd_status_thresholds": {
@@ -1243,10 +1716,29 @@ def run_rtsp(args, model, source, capture_factory=None):
                 "Inference time measures the P2PNet forward pass only. Total "
                 "processing time per selected frame includes preprocessing, "
                 "inference, point filtering, overlay drawing, and optional video "
-                "writing; stream monitoring duration includes connection waits."
+                "writing. Display update time is measured separately and is not "
+                "included in processing FPS; stream monitoring duration includes "
+                "connection waits."
             ),
             "source_url_redacted": True,
             "interrupted_by_user": interrupted,
+            "camera_id": zone_config["camera_id"] if zone_config is not None else None,
+            "zone_occupancy": (
+                last_zone_publication["zone_counts"]
+                if last_zone_publication is not None
+                else ({zone["name"]: 0 for zone in zone_config["zones"]} if zone_config is not None else None)
+            ),
+            "total_occupancy": (
+                last_zone_publication["total"]
+                if last_zone_publication is not None
+                else (0 if zone_config is not None else None)
+            ),
+            "occupancy_window_seconds": (
+                DEFAULT_WINDOW_SECONDS if zone_config is not None else None
+            ),
+            "zone_occupancy_updates": (
+                zone_occupancy_updates if zone_config is not None else None
+            ),
         }
         with temporary_summary.open("w", encoding="utf-8") as summary_file:
             json.dump(summary, summary_file, indent=2)
@@ -1262,8 +1754,16 @@ def run_rtsp(args, model, source, capture_factory=None):
         print(f"RTSP frame counts CSV: {csv_path}")
         print(f"RTSP summary: {summary_path}")
 
-        if failure_reason and processed_frames == 0:
-            raise RuntimeError(failure_reason)
+        if failure_reason:
+            raise RuntimeError(
+                "{} Processed {} frame(s); partial CSV and summary were saved to "
+                "{} and {}.".format(
+                    failure_reason,
+                    processed_frames,
+                    csv_path,
+                    summary_path,
+                )
+            )
     finally:
         if not reader.stop():
             print("Warning: RTSP frame reader did not stop within its timeout.")
@@ -1336,10 +1836,13 @@ def main():
         if args.output is not None and not args.record:
             raise ValueError("--output in RTSP mode requires --record.")
         source = resolve_rtsp_source(args)
+        load_zone_config_for_source(args, source)
         if not ffmpeg_backend_available():
             raise RuntimeError(
                 "RTSP mode requires OpenCV built with the FFmpeg video backend."
             )
+        if not args.no_display:
+            validate_display_environment()
         if args.threads:
             torch.set_num_threads(args.threads)
         torch.set_num_interop_threads(1)
@@ -1365,6 +1868,7 @@ def main():
         raise ValueError("--output must use the .mp4 extension.")
 
     input_path = args.input.resolve()
+    load_zone_config_for_source(args, input_path)
     output_path = args.output.resolve()
     csv_path = output_path.parent / "park_frame_counts.csv"
     summary_path = output_path.parent / "park_video_summary.json"
@@ -1457,6 +1961,34 @@ def main():
     processed_frames = 0
     decoded_frames = 0
     video_started = time.perf_counter()
+    zone_config = getattr(args, "zone_config", None)
+    zone_assigner = ZoneAssigner(zone_config) if zone_config is not None else None
+    zone_aggregator = (
+        AsyncWindowMedianAggregator(
+            [zone["name"] for zone in zone_config["zones"]],
+            DEFAULT_WINDOW_SECONDS,
+            start_time=0.0,
+        )
+        if zone_config is not None
+        else None
+    )
+    last_zone_publication = None
+    last_zone_update = None
+    zone_occupancy_updates = []
+    zone_checked_size = None
+
+    def update_video_zone_publication(publication, timestamp):
+        nonlocal last_zone_publication, last_zone_update
+        if publication is not None:
+            last_zone_publication = publication
+            last_zone_update = timestamp
+            zone_occupancy_updates.append({
+                "updated_at": timestamp,
+                "zone_counts": publication["zone_counts"],
+                "total": publication["total"],
+                "sample_count": publication["sample_count"],
+            })
+
     completed = False
     try:
         with temporary_csv.open("w", newline="", encoding="utf-8") as csv_file:
@@ -1472,9 +2004,15 @@ def main():
                     "postprocessing_time_ms",
                     "processing_time_ms",
                     "inference_fps",
+                    "inference_throughput_fps",
                     "processing_fps",
                     "cpu_percent",
                     "memory_mb",
+                    "zone_occupancy_json",
+                    "total_occupancy",
+                    "published_zone_occupancy_json",
+                    "published_total_occupancy",
+                    "occupancy_window_published",
                 ],
             )
             csv_writer.writeheader()
@@ -1493,11 +2031,40 @@ def main():
                     frame_index = decoded_frames
                     frame_number = frame_index + 1
                     decoded_frames += 1
+                    video_timestamp = frame_index / source_fps
+                    if zone_aggregator is not None:
+                        zone_publication = zone_aggregator.last_published
+                        if zone_publication != last_zone_publication:
+                            update_video_zone_publication(
+                                zone_publication,
+                                timestamp_for_frame(frame_index, source_fps),
+                            )
+                            zone_published_this_frame = zone_publication is not None
+                    else:
+                        zone_publication = None
+                        zone_published_this_frame = False
                     if frame_index % args.frame_skip:
+                        if zone_config is not None and not getattr(args, "hide_zone_overlay", False):
+                            draw_zone_overlay(
+                                frame,
+                                zone_config,
+                                last_zone_publication,
+                                last_zone_update,
+                                seconds_until_zone_update(
+                                    video_timestamp,
+                                    last_zone_publication["window_start"]
+                                    if last_zone_publication is not None
+                                    else 0.0,
+                                    DEFAULT_WINDOW_SECONDS,
+                                ),
+                            )
                         writer.write(frame)
                         continue
 
                     timestamp = timestamp_for_frame(frame_index, source_fps)
+                    if zone_config is not None and zone_checked_size != frame.shape[:2]:
+                        warn_if_camera_frame_changed(zone_config, frame)
+                        zone_checked_size = frame.shape[:2]
                     (
                         points,
                         inference_ms,
@@ -1510,6 +2077,15 @@ def main():
                         args.max_long_edge,
                     )
                     count = len(points)
+                    zone_counts = None
+                    if zone_config is not None:
+                        zone_counts = zone_assigner.assign(
+                            points,
+                            frame.shape[1],
+                            frame.shape[0],
+                            frame=frame,
+                        )
+                        zone_aggregator.submit(zone_counts, video_timestamp)
                     status = status_for_count(
                         count,
                         args.low_max_count,
@@ -1522,6 +2098,20 @@ def main():
                         timestamp,
                         status,
                     )
+                    if zone_config is not None and not getattr(args, "hide_zone_overlay", False):
+                        draw_zone_overlay(
+                            frame,
+                            zone_config,
+                            last_zone_publication,
+                            last_zone_update,
+                            seconds_until_zone_update(
+                                video_timestamp,
+                                last_zone_publication["window_start"]
+                                if last_zone_publication is not None
+                                else 0.0,
+                                DEFAULT_WINDOW_SECONDS,
+                            ),
+                        )
                     writer.write(frame)
 
                     processing_ms = (time.perf_counter() - frame_started) * 1000.0
@@ -1552,11 +2142,36 @@ def main():
                         "inference_fps": (
                             f"{rolling_metrics['inference_fps']:.3f}"
                         ),
+                        "inference_throughput_fps": (
+                            f"{processed_frames / max(time.perf_counter() - video_started, 1e-9):.3f}"
+                        ),
                         "processing_fps": (
                             f"{rolling_metrics['processing_fps']:.3f}"
                         ),
                         "cpu_percent": f"{latest_resources['cpu_percent']:.1f}",
                         "memory_mb": f"{latest_resources['memory_mb']:.1f}",
+                        "zone_occupancy_json": (
+                            json.dumps(zone_counts, separators=(",", ":"))
+                            if zone_counts is not None
+                            else ""
+                        ),
+                        "total_occupancy": (
+                            sum(zone_counts.values()) if zone_counts is not None else ""
+                        ),
+                        "published_zone_occupancy_json": (
+                            json.dumps(
+                                last_zone_publication["zone_counts"],
+                                separators=(",", ":"),
+                            )
+                            if last_zone_publication is not None
+                            else ""
+                        ),
+                        "published_total_occupancy": (
+                            last_zone_publication["total"]
+                            if last_zone_publication is not None
+                            else ""
+                        ),
+                        "occupancy_window_published": zone_published_this_frame,
                     })
                     if frame_number == 1 or frame_number % 30 == 0:
                         print(
@@ -1574,6 +2189,11 @@ def main():
         capture.release()
         if processed_frames == 0:
             raise RuntimeError(f"No video frames could be decoded from '{input_path}'.")
+        if zone_aggregator is not None:
+            update_video_zone_publication(
+                zone_aggregator.close(),
+                timestamp_for_frame(decoded_frames - 1, source_fps),
+            )
         if (
             not args.max_frames
             and source_frames > 0
@@ -1605,7 +2225,14 @@ def main():
             "average_inference_time_ms_per_frame": inference_stats.mean,
             "average_postprocessing_time_ms_per_frame": postprocessing_stats.mean,
             "average_total_processing_time_ms_per_frame": processing_stats.mean,
+            "average_end_to_end_latency_ms_per_frame": processing_stats.mean,
+            "display_fps": None,
             "average_processing_fps": (
+                processed_frames / video_processing_seconds
+                if video_processing_seconds > 0
+                else 0.0
+            ),
+            "average_inference_throughput_fps": (
                 processed_frames / video_processing_seconds
                 if video_processing_seconds > 0
                 else 0.0
@@ -1617,6 +2244,11 @@ def main():
             ),
             "video_processing_wall_time_seconds": video_processing_seconds,
             "average_inference_fps": (
+                processed_frames * 1000.0 / inference_stats.total
+                if inference_stats.total > 0
+                else 0.0
+            ),
+            "average_model_forward_fps": (
                 processed_frames * 1000.0 / inference_stats.total
                 if inference_stats.total > 0
                 else 0.0
@@ -1651,6 +2283,23 @@ def main():
                 "it excludes model loading and CSV/summary bookkeeping."
             ),
             "frame_limit_applied": args.max_frames or None,
+            "camera_id": zone_config["camera_id"] if zone_config is not None else None,
+            "zone_occupancy": (
+                last_zone_publication["zone_counts"]
+                if last_zone_publication is not None
+                else ({zone["name"]: 0 for zone in zone_config["zones"]} if zone_config is not None else None)
+            ),
+            "total_occupancy": (
+                last_zone_publication["total"]
+                if last_zone_publication is not None
+                else (0 if zone_config is not None else None)
+            ),
+            "occupancy_window_seconds": (
+                DEFAULT_WINDOW_SECONDS if zone_config is not None else None
+            ),
+            "zone_occupancy_updates": (
+                zone_occupancy_updates if zone_config is not None else None
+            ),
         }
         with temporary_summary.open("w", encoding="utf-8") as summary_file:
             json.dump(summary, summary_file, indent=2)

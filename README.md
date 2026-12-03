@@ -27,6 +27,9 @@ trained checkpoint are not replaced or retrained by the inference commands.
   retains source-frame dimensions independently of display resizing.
 - JSON examples for video and RTSP options. Camera URLs and credentials are
   supplied locally through environment variables, not committed config.
+- Camera-specific polygon zones, exclusion masks, optional ground-plane
+  homography, and four-second median occupancy publication. These functions
+  are optional and do not alter model weights or inference architecture.
 
 The software reports measured processing speed; it does not guarantee
 real-time performance or provide safety monitoring. LOW/MODERATE/HIGH count
@@ -44,8 +47,10 @@ P2PNet/
   inference/               Device selection, image inference, and metrics
   original_repo/            Upstream P2PNet model, training and license
   preprocessing/            Dataset validation and list-generation scripts
+  inference/zones.py        Camera configs, polygon assignment, calibration and aggregation
   scripts/                 CPU setup and reproducible benchmark scripts
   tests/                   RTSP/display/configuration unit tests
+  annotate_zones.py         Local snapshot/video-frame zone annotation
   predict_video.py          Prerecorded video and RTSP inference
   requirements*.txt         Common, CPU, and CUDA dependency setup
 ```
@@ -203,6 +208,17 @@ Evaluation requires the relevant local dataset images, annotations, and
 manifests. See [dataset/README.md](dataset/README.md) for directory layouts,
 dataset restrictions, and preparation scripts.
 
+## Fine-tuning on JHU-CROWD++
+
+The separate upstream-compatible fine-tuning command loads the original
+`SHTechA.pth` checkpoint strictly and writes all training artifacts under
+`outputs/finetuning_jhu/`. It validates annotations before training and
+requires the real JHU image/GT directories. See
+[docs/jhu-crowd-finetuning.md](docs/jhu-crowd-finetuning.md) for the audit
+findings, integrity policy, smoke test, training, resume, and test-evaluation
+commands. The raw JHU data is academic/non-commercial and is not included in
+Git.
+
 ## Prerecorded video inference
 
 `predict_video.py` accepts common MP4, AVI, or MOV inputs when the installed
@@ -241,57 +257,189 @@ FPS includes preprocessing, inference, postprocessing, overlays, and recording
 writes, but excludes model initialization. Existing output paths are protected:
 select a new output path or explicitly pass `--overwrite`.
 
+## Custom camera zones and occupancy
+
+The annotation tool works only with a local snapshot or a frame from a local
+video; it does not connect to a camera or start inference. Save a snapshot from
+the camera using your usual camera/NVR tools, then run:
+
+```bash
+.venv-py310/bin/python annotate_zones.py \
+  --camera-id lobby-camera \
+  --source /path/to/lobby-snapshot.jpg
+```
+
+For a local reference video, add `--frame-index 120` (zero-based). The window
+supports these controls:
+
+- `z`, `x`, `f`: draw a zone, exclusion region, or floor boundary; click
+  vertices and press Enter to finish. A zone prompts for name, capacity, and
+  optional category.
+- Click inside a polygon to select it. Drag a vertex to edit the boundary;
+  press `m` to toggle whole-polygon movement. `n`, `c`, `k`, and `t` rename,
+  change capacity, change category, and set Low/Medium capacity thresholds.
+- `g`: mark at least four known image locations for ground calibration; press
+  Enter and enter their corresponding ground-plane x/y coordinates. Use
+  locations on one planar surface.
+- `d` deletes the selected item, `u` undoes a pending vertex, `p` previews the
+  complete JSON and overlap warnings, `s` previews and confirms a save, and
+  `q` exits without saving.
+
+Each camera is stored as its own versioned JSON file under
+`configs/cameras/`. These local files are git-ignored. Zone and mask vertices
+are normalized to the reference frame; a resolution change with a compatible
+aspect ratio reuses those coordinates. A changed aspect ratio or a substantial
+change in the reference-frame signature prints a warning so alignment can be
+reviewed. Annotation edits load the existing camera JSON before presenting the
+editor.
+
+Use the exact same `--camera-id` for prediction to select that configuration.
+Without an explicit ID, video and RTSP sources get a stable source-derived ID;
+prediction prints that ID so it can also be supplied to the annotation tool.
+For local video:
+
+```bash
+.venv-py310/bin/python predict_video.py \
+  --input /path/to/lobby-video.mp4 \
+  --camera-id lobby-camera \
+  --checkpoint original_repo/weights/SHTechA.pth \
+  --device auto
+```
+
+For RTSP, pass that same ID in the existing explicit camera workflow:
+
+```bash
+.venv-py310/bin/python predict_video.py \
+  --mode rtsp \
+  --source-env P2PNET_RTSP_URL \
+  --camera-id lobby-camera \
+  --checkpoint original_repo/weights/SHTechA.pth \
+  --device auto
+```
+
+`--zone-config-dir` selects another configuration directory.
+`--hide-zone-overlay` hides zone graphics without disabling occupancy
+calculation. Predictions are assigned to at most one zone: zones are checked
+in saved JSON order and the first match wins. Overlapping polygons are
+highlighted in the preview and warned about on save. Predictions in exclusions
+or outside a configured floor boundary are discarded. Unassigned predictions
+outside every zone do not contribute to any zone or total.
+
+At the end of each four-second interval, the median is computed separately for
+each zone; total occupancy is the sum of those published zone medians. The
+published set stays visible until a later interval has valid samples. Empty or
+interrupted intervals do not replace the last published counts; a final
+non-empty partial interval is included in the run summary. CSV output contains
+per-inference estimates and the most recently published zone set; JSON
+summaries include each publication with its update time and sample count.
+Zone geometry is prevalidated once per camera, and per-frame zone counts are
+submitted through a thread-safe non-blocking queue to a separate aggregation
+worker. The worker's median calculation and four-second publication never run
+in the model inference path. Live summaries separately report model-forward
+FPS, sustained inference throughput, display FPS, and capture-to-inference
+end-to-end latency; prerecorded-video summaries report model-forward FPS,
+sustained throughput, and per-frame processing latency (there is no live
+display in that mode).
+Each zone's occupancy percentage is count/capacity; the Low/Medium/High bands
+use that zone's configurable capacity fractions, initially 50% and 80%.
+
+The config contains the camera identifier, reference dimensions and framing
+signature, normalized custom polygons, capacities, categories, occupancy
+thresholds, exclusion regions, optional floor boundary, and optional paired
+image/ground calibration references (with a derived homography). Example
+schema:
+
+```json
+{
+  "version": 1,
+  "camera_id": "lobby-camera",
+  "reference_frame": {"width": 1920, "height": 1080},
+  "zones": [
+    {
+      "name": "User-drawn area",
+      "polygon": [[0.10, 0.20], [0.55, 0.20], [0.55, 0.90], [0.10, 0.90]],
+      "capacity": 24,
+      "category": "public",
+      "thresholds": {"low_max": 0.5, "medium_max": 0.8}
+    }
+  ],
+  "exclusion_regions": [],
+  "floor_boundary": null,
+  "ground_calibration": null,
+  "assignment": {
+    "policy": "first_matching_zone_in_configuration_order",
+    "point_reference": "p2pnet_head_point_approximation",
+    "footpoint_estimator": null
+  }
+}
+```
+
+The polygon above is illustrative only; no example zone is loaded as a
+default. The homography is valid only for a calibrated planar surface and
+cannot separate floors. P2PNet's `pred_points` are point detections trained
+against annotated head points: they are not boxes, person tracks, footpoints,
+or floor labels. A homography maps the selected point reference; it does not
+turn a head point into a ground-contact estimate. The assignment API accepts
+an optional footpoint estimator callback that returns one image-space
+ground-contact point per unique prediction. No such estimator is bundled, so
+without an external estimator the head-point fallback is explicitly
+approximate, even with a homography. This system must not be used as a
+life-safety or access-control guarantee.
+
 ## Live RTSP inference
 
 The camera or NVR must be reachable over the network, have RTSP enabled, and
 provide an account with permission to view the stream. Obtain the URL and stream
-path from the device configuration or vendor documentation. Codec support
-depends on the installed OpenCV FFmpeg backend; H.265 is not guaranteed.
+path from the device configuration or vendor documentation. The installed
+OpenCV wheel has its FFmpeg backend enabled and the system FFmpeg has H.264 and
+HEVC decoders, but the camera's actual stream codec is not verified until a
+camera stream is tested.
 
 For safer credential handling, place the URL in an environment variable rather
-than a committed file or command line. In PowerShell, set it for the current
-session (replace placeholders locally; do not share the value):
-
-```powershell
-$env:P2PNET_RTSP_URL = "rtsp://<username>:<password>@<camera-host>:554/<stream-path>"
-```
-
-Start monitoring; press `q` in the display window or `Ctrl+C` to stop:
-
-```powershell
-.\.venv-cpu\Scripts\python.exe .\predict_video.py `
-  --mode rtsp `
-  --source-env P2PNET_RTSP_URL `
-  --device cpu `
-  --threads 0
-```
-
-On Ubuntu with the GPU environment:
+than a committed file or command line. On the local Ubuntu desktop, enter it
+without echoing it or putting it in shell history:
 
 ```bash
-export P2PNET_RTSP_URL='rtsp://USERNAME:PASSWORD@CAMERA_IP:554/live/2/1/avm'
+read -rsp 'RTSP/RTSPS URL: ' P2PNET_RTSP_URL
+printf '\n'
+export P2PNET_RTSP_URL
 export OPENCV_FFMPEG_CAPTURE_OPTIONS='rtsp_transport;tcp|fflags;nobuffer|flags;low_delay'
-
-.venv-gpu/bin/python predict_video.py \
-  --mode rtsp \
-  --source "$P2PNET_RTSP_URL" \
-  --device cuda:0 \
-  --checkpoint ./original_repo/weights/SHTechA.pth \
-  --frame-skip 1 \
-  --reconnect-interval 3 \
-  --open-timeout-ms 5000 \
-  --read-timeout-ms 3000
 ```
 
-For optional annotated recording or a five-minute bounded run:
+If a username or password contains URL-reserved characters such as `@`, `:`,
+`/`, `?`, `#`, or `%`, percent-encode those characters in the credential
+component. Do not paste the URL into logs or command-line arguments.
 
-```powershell
-.\.venv-cpu\Scripts\python.exe .\predict_video.py `
-  --mode rtsp `
-  --source-env P2PNET_RTSP_URL `
-  --device cpu `
-  --record `
-  --duration 300
+Confirm this is a local graphical desktop session before starting. The current
+OpenCV wheel uses Qt's XCB plugin; it needs the desktop's `DISPLAY` (normally
+provided by X11 or XWayland):
+
+```bash
+printf 'DISPLAY=%s  WAYLAND_DISPLAY=%s  SESSION=%s\n' \
+  "${DISPLAY:-unset}" "${WAYLAND_DISPLAY:-unset}" "${XDG_SESSION_TYPE:-unset}"
+.venv-py310/bin/python -c 'import cv2; print("OpenCV", cv2.__version__, "GUI", cv2.currentUIFramework())'
+```
+
+Start the pretrained P2PNet RTSP workflow from that desktop terminal. The
+application opens a visible window, overlays count/points/status and timing,
+and stops cleanly when you press `q` in the window. `Ctrl+C` is also supported.
+
+```bash
+.venv-py310/bin/python -u predict_video.py \
+  --mode rtsp \
+  --source-env P2PNET_RTSP_URL \
+  --checkpoint original_repo/weights/SHTechA.pth \
+  --device cuda
+```
+
+For optional annotated recording or a bounded 5-minute run:
+
+```bash
+.venv-py310/bin/python -u predict_video.py \
+  --mode rtsp \
+  --source-env P2PNET_RTSP_URL \
+  --checkpoint original_repo/weights/SHTechA.pth \
+  --device cuda --record --duration 300
 ```
 
 The default RTSP outputs are:
@@ -304,6 +452,9 @@ Recording preserves the incoming frame resolution; display resizing does not
 change the saved video. The CSV separates preprocessing, inference,
 postprocessing, and total processing time and records rolling inference/
 processing FPS, CPU utilization, memory, count, timestamp, and camera status.
+The live window reports display-update latency separately, and the summary
+includes the decoded frame dimensions, reported stream FPS, and any terminal
+connection/decode failure.
 The JSON summary includes processed frames, count statistics, timing averages,
 CPU/memory, total monitoring duration, and reconnect attempts. It does not
 contain the source URL. Existing results are preserved; when default results
@@ -311,7 +462,10 @@ already exist, a timestamped set of output names is selected automatically.
 
 The reader uses OpenCV's FFmpeg backend, bounded open/read timeouts, TCP
 transport, a one-frame capture buffer where available, and a latest-frame
-strategy. It retries temporary failures up to `--max-reconnect-attempts`.
+strategy. It validates decoded frames and retries temporary failures up to
+`--max-reconnect-attempts`; exhaustion preserves partial results and exits with
+a clear error. Reconnection waits are bounded and the reader thread is joined
+on quit/interrupt.
 Useful options:
 
 | Option | Default | Description |
@@ -344,7 +498,17 @@ supported but may expose credentials in shell history or process listings.
   permissions, RTSP setting, firewall, and VPN.
 - Ensure OpenCV reports FFmpeg support. If FFmpeg is unavailable or cannot
   decode the codec, install a compatible OpenCV build or use a camera stream
-  codec supported by that FFmpeg build.
+  codec supported by that FFmpeg build. Check decoders with
+  `ffmpeg -hide_banner -decoders | grep -E 'h264|hevc'`.
+- If `DISPLAY` is unset, run from a terminal opened in the local Ubuntu desktop
+  session. The program fails early with a message instead of attempting an
+  unusable Qt window. Do not set a guessed display value or use X11 forwarding.
+- If Qt reports an XCB error, inspect the bundled plugin dependencies:
+  `ldd .venv-py310/lib/python3.10/site-packages/cv2/qt/plugins/platforms/libqxcb.so | grep 'not found'`.
+- Check GPU availability with `.venv-py310/bin/python -c 'import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0) if torch.cuda.is_available() else "no CUDA")'`
+  and monitor utilization in another terminal with `watch -n1 nvidia-smi`.
+- For network reachability, test the camera host and RTSP port without placing
+  credentials in command arguments, for example `nc -vz <camera-host> 554`.
 - Check that the output folder is writable and the OpenCV build can write
   `mp4v` MP4 files if recording fails.
 - Use `--no-display` on a headless computer; set `--duration` or stop with
@@ -378,8 +542,11 @@ The tests cover device selection behavior, checkpoint-independent point
 filtering, URL/config validation, simulated latest-frame and reconnect
 behavior, output-name collision handling, and display aspect-ratio/point
 mapping. They also verify preprocessing parity, rolling metrics, and local
-process CPU/memory reporting. They do not prove access to a real camera or
-CUDA availability.
+process CPU/memory reporting. Zone tests cover polygon and boundary validation,
+overlaps/exclusions, normalized resolution mapping, camera config isolation
+and loading, framing/calibration validation, ground-contact estimator
+integration, single-zone assignment, and four-second median consistency.
+They do not prove access to a real camera or CUDA availability.
 
 ## Reproducible CPU benchmark
 
