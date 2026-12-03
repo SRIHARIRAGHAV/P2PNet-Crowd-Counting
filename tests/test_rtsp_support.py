@@ -112,6 +112,11 @@ class RtspSupportTests(unittest.TestCase):
 
         self.assertEqual(args.threads, 0)
         self.assertEqual(args.frame_skip, 2)
+        self.assertEqual(args.marker_radius, 2)
+
+    def test_marker_radius_can_be_configured(self):
+        args = parse_args(["--marker-radius", "3"])
+        self.assertEqual(args.marker_radius, 3)
 
     def test_example_configs_use_unthrottled_default_thread_selection(self):
         for config_name in ("video.example.json", "rtsp.example.json"):
@@ -346,6 +351,47 @@ class RtspSupportTests(unittest.TestCase):
                             [0, 0, 255],
                         )
                     )
+
+    def test_head_markers_are_small_outlined_centered_and_resolution_scaled(self):
+        frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        frame[:, 960:] = 255
+        points = np.asarray([[480.0, 540.0], [1440.0, 540.0]], dtype=np.float32)
+        draw_head_points(frame, points)
+
+        for x, y in points:
+            center_x, center_y = int(x), int(y)
+            self.assertTrue(
+                np.array_equal(frame[center_y, center_x], [0, 0, 255])
+            )
+            radius = 2
+            red_pixels = np.all(frame == [0, 0, 255], axis=2)
+            local_red = red_pixels[
+                center_y - 4:center_y + 5,
+                center_x - 4:center_x + 5,
+            ]
+            self.assertGreaterEqual(int(local_red.sum()), 9)
+            self.assertLessEqual(int(local_red.sum()), 13)
+            outer_ring = frame[
+                center_y - 3:center_y + 4,
+                center_x - 3:center_x + 4,
+            ]
+            self.assertTrue(np.any(np.all(outer_ring == [255, 255, 255], axis=2)))
+            if x > 960:
+                dark_outline = frame[
+                    center_y - 4:center_y + 5,
+                    center_x - 4:center_x + 5,
+                ]
+                self.assertTrue(np.any(np.all(dark_outline == [0, 0, 0], axis=2)))
+            self.assertLessEqual(radius, 3)
+
+        standard = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        enlarged = np.zeros((2160, 3840, 3), dtype=np.uint8)
+        draw_head_points(standard, [[500, 500]], marker_radius=3)
+        draw_head_points(enlarged, [[1000, 1000]], marker_radius=3)
+        standard_red = np.all(standard == [0, 0, 255], axis=2)
+        enlarged_red = np.all(enlarged == [0, 0, 255], axis=2)
+        self.assertEqual(int(standard_red.sum()), 29)
+        self.assertEqual(int(enlarged_red.sum()), 113)
 
     def test_automatic_display_size_fits_screen_without_upscaling(self):
         with mock.patch(

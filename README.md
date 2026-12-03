@@ -342,6 +342,10 @@ sustained throughput, and per-frame processing latency (there is no live
 display in that mode).
 Each zone's occupancy percentage is count/capacity; the Low/Medium/High bands
 use that zone's configurable capacity fractions, initially 50% and 80%.
+Head-point markers are small red circles with thin dark/white outlines; their
+radius scales with frame width from a 1920-pixel reference and is configurable
+with `--marker-radius` (1-10, default 2). The marker option affects rendering
+only, not predicted point coordinates, confidence filtering, or counts.
 
 The config contains the camera identifier, reference dimensions and framing
 signature, normalized custom polygons, capacities, categories, occupancy

@@ -102,6 +102,12 @@ def parse_args(argv=None):
         help="Inference device (default: CUDA when available, otherwise CPU).",
     )
     parser.add_argument("--threshold", type=float, default=0.5)
+    parser.add_argument(
+        "--marker-radius",
+        type=int,
+        default=2,
+        help="Head-point marker radius at 1920px frame width (valid range: 1-10).",
+    )
     parser.add_argument("--max-long-edge", type=int, default=1024)
     parser.add_argument(
         "--threads",
@@ -780,16 +786,19 @@ class LatestFrameReader:
                 self._condition.notify_all()
 
 
-def draw_head_points(frame, points):
+def draw_head_points(frame, points, marker_radius=2):
     height, width = frame.shape[:2]
-    radius = max(3, min(4, int(round(width / 300.0))))
+    if not isinstance(marker_radius, int) or not 1 <= marker_radius <= 10:
+        raise ValueError("Head-point marker radius must be an integer from 1 to 10.")
+    radius = max(1, int(round(marker_radius * width / 1920.0)))
     for x, y_point in points:
         center = (
             int(np.clip(round(float(x)), 0, width - 1)),
             int(np.clip(round(float(y_point)), 0, height - 1)),
         )
-        cv2.circle(frame, center, radius + 1, (255, 255, 255), 1, cv2.LINE_AA)
-        cv2.circle(frame, center, radius, (0, 0, 255), -1, cv2.LINE_AA)
+        cv2.circle(frame, center, radius + 2, (0, 0, 0), 1, cv2.LINE_8)
+        cv2.circle(frame, center, radius + 1, (255, 255, 255), 1, cv2.LINE_8)
+        cv2.circle(frame, center, radius, (0, 0, 255), -1, cv2.LINE_8)
 
 
 def draw_zone_overlay(
@@ -884,6 +893,7 @@ def draw_overlay(
     frame_number,
     timestamp,
     status,
+    marker_radius=2,
 ):
     height, width = frame.shape[:2]
     scale = max(0.35, min(0.65, width / 1000.0 * 0.58))
@@ -918,7 +928,7 @@ def draw_overlay(
         )
         y += line_height
 
-    draw_head_points(frame, points)
+    draw_head_points(frame, points, marker_radius)
 
 
 def draw_live_overlay(
@@ -931,6 +941,7 @@ def draw_live_overlay(
     processing_fps,
     crowd_status,
     performance=None,
+    marker_radius=2,
 ):
     height, width = frame.shape[:2]
     scale = max(0.35, min(0.65, width / 1000.0 * 0.58))
@@ -1025,7 +1036,7 @@ def draw_live_overlay(
             cv2.LINE_AA,
         )
         y += line_height
-    draw_head_points(frame, points)
+    draw_head_points(frame, points, marker_radius)
 
 
 def load_model(checkpoint_path, device):
@@ -1414,6 +1425,7 @@ def run_rtsp(args, model, source, capture_factory=None):
                                 ) / max(time.monotonic() - started, 1e-9),
                                 "end_to_end_latency_ms": last_end_to_end_latency_ms,
                             },
+                            marker_radius=getattr(args, "marker_radius", 2),
                         )
                         if zone_config is not None and not getattr(args, "hide_zone_overlay", False):
                             draw_zone_overlay(
@@ -1578,6 +1590,7 @@ def run_rtsp(args, model, source, capture_factory=None):
                                 ) / max(time.monotonic() - started, 1e-9),
                                 "end_to_end_latency_ms": last_end_to_end_latency_ms,
                             },
+                            marker_radius=getattr(args, "marker_radius", 2),
                         )
                         if zone_config is not None and not getattr(args, "hide_zone_overlay", False):
                             draw_zone_overlay(
@@ -1781,6 +1794,8 @@ def main():
     args = parse_args()
     if not 0.0 <= args.threshold <= 1.0:
         raise ValueError("--threshold must be between 0 and 1.")
+    if not 1 <= args.marker_radius <= 10:
+        raise ValueError("--marker-radius must be between 1 and 10.")
     if args.max_long_edge < 128:
         raise ValueError("--max-long-edge must be at least 128.")
     if args.threads < 0:
@@ -2097,6 +2112,7 @@ def main():
                         frame_number,
                         timestamp,
                         status,
+                        marker_radius=args.marker_radius,
                     )
                     if zone_config is not None and not getattr(args, "hide_zone_overlay", False):
                         draw_zone_overlay(
