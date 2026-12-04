@@ -2811,6 +2811,7 @@ def main():
                     frame_number = frame_index + 1
                     decoded_frames += 1
                     video_timestamp = frame_index / source_fps
+                    zone_published_this_frame = False
                     if zone_aggregator is not None:
                         zone_publication = zone_aggregator.last_published
                         if zone_publication != last_zone_publication:
@@ -2821,7 +2822,6 @@ def main():
                             zone_published_this_frame = zone_publication is not None
                     else:
                         zone_publication = None
-                        zone_published_this_frame = False
                     if frame_index % args.frame_skip:
                         if zone_config is not None and not getattr(args, "hide_zone_overlay", False):
                             draw_zone_overlay(
