@@ -44,3 +44,5 @@ dataset/crowd_counting/annotations/counts.csv
 dataset/JHU-CROWD++/train/
 dataset/JHU-CROWD++/val/
 dataset/JHU-CROWD++/test/
+video_predictions.zip
+videos/

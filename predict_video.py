@@ -35,7 +35,9 @@ from inference.performance import (
 from inference.zones import (
     AsyncWindowMedianAggregator,
     DEFAULT_WINDOW_SECONDS,
+    camera_config_path,
     check_frame_compatibility,
+    find_camera_config_path,
     load_camera_config,
     occupancy_details,
     ZoneAssigner,
@@ -136,6 +138,17 @@ def parse_args(argv=None):
         action="store_true",
         help="Hide zone annotations while keeping occupancy calculation enabled.",
     )
+    parser.add_argument(
+        "--interactive-zones",
+        action="store_true",
+        help="Interactively monitor configured RTSP camera zones.",
+    )
+    parser.add_argument(
+        "--report-interval",
+        type=float,
+        default=5.0,
+        help="Seconds between terminal zone-monitoring records (default: 5).",
+    )
     parser.add_argument("--low-max-count", type=int, default=20)
     parser.add_argument("--moderate-max-count", type=int, default=50)
     parser.add_argument("--duration", type=float, default=0.0)
@@ -187,6 +200,7 @@ def parse_args(argv=None):
         "overwrite",
         "channels_last",
         "hide_zone_overlay",
+        "interactive_zones",
     }
     defaults = {}
     for key, value in config_values.items():
@@ -260,13 +274,34 @@ def seconds_until_zone_update(timestamp, window_start, window_seconds):
 
 def load_zone_config_for_source(args, source=None):
     args.camera_id = camera_identifier_for(args, source)
+    config_path = find_camera_config_path(
+        args.zone_config_dir,
+        args.camera_id,
+    ) or camera_config_path(args.zone_config_dir, args.camera_id)
+    print(f"Camera zone configuration file: {config_path.resolve()}")
     args.zone_config = load_camera_config(args.zone_config_dir, args.camera_id)
     if args.zone_config is None:
-        print(
-            f"No saved zones for camera '{args.camera_id}'. "
-            "Run annotate_zones.py with this camera identifier to create them."
+        message = (
+            f"No saved zone configuration for camera '{args.camera_id}' at "
+            f"'{config_path.resolve()}'. Create it with "
+            f"`python annotate_zones.py --camera-id \"{args.camera_id}\" "
+            "--source <LOCAL_IMAGE_OR_VIDEO>`."
         )
+        print(message)
+        if getattr(args, "interactive_zones", False):
+            raise FileNotFoundError(message)
     else:
+        if not args.zone_config["zones"]:
+            message = (
+                f"Zone configuration '{config_path.resolve()}' for camera "
+                f"'{args.camera_id}' contains no zones. Add polygons with "
+                "`python annotate_zones.py --camera-id <CAMERA_ID> "
+                "--source <LOCAL_IMAGE_OR_VIDEO>`."
+            )
+            print(message)
+            if getattr(args, "interactive_zones", False):
+                raise ValueError(message)
+            return args.zone_config
         print(
             f"Loaded {len(args.zone_config['zones'])} zone(s) for camera "
             f"'{args.camera_id}'."
@@ -1790,6 +1825,709 @@ def run_rtsp(args, model, source, capture_factory=None):
                     path.unlink()
 
 
+def select_zone(zone_config, camera_id, input_func=None, output_fn=print):
+    input_func = input_func or input
+    zones = zone_config["zones"]
+    output_fn(f"\nAvailable zones for camera {camera_id}:")
+    for index, zone in enumerate(zones, start=1):
+        output_fn(f"{index}. {zone['name']}")
+    output_fn("Q. Quit")
+
+    while True:
+        try:
+            answer = input_func("Select a zone number (or Q to quit): ").strip()
+        except EOFError:
+            return None
+        if answer.lower() == "q":
+            return None
+        try:
+            selection = int(answer)
+        except ValueError:
+            output_fn("Invalid selection. Enter a listed zone number or Q.")
+            continue
+        if 1 <= selection <= len(zones):
+            return selection - 1
+        output_fn("Invalid selection. Enter a listed zone number or Q.")
+
+
+def select_monitoring_mode(
+    input_func=None,
+    output_fn=print,
+    terminal_only=True,
+    live_video=True,
+):
+    input_func = input_func or input
+    output_fn("Select Monitoring Mode:")
+    options = []
+    if terminal_only:
+        options.append(("1", False, "Terminal Monitoring Only"))
+    if live_video:
+        number = "2" if terminal_only else "1"
+        options.append((number, True, "Live Video + Terminal Monitoring"))
+    exit_number = "3" if terminal_only and live_video else str(len(options) + 1)
+    for number, _, label in options:
+        output_fn(f"{number}. {label}")
+    output_fn(f"{exit_number}. Exit")
+
+    while True:
+        try:
+            choice = input_func("Enter your choice: ").strip()
+        except EOFError:
+            return None
+        if choice.lower() == "q":
+            return None
+        for number, show_video, _ in options:
+            if choice == number:
+                return show_video
+        if choice == exit_number:
+            return None
+        valid_choices = ", ".join(number for number, _, _ in options)
+        output_fn(f"Invalid choice. Enter {valid_choices}, or {exit_number} to exit.")
+
+
+def monitor_selected_zone(
+    args,
+    model,
+    reader,
+    zone_config,
+    zone_index,
+    last_sequence,
+    output_fn=print,
+    clock=time.monotonic,
+    wall_clock=datetime.now,
+):
+    zone = zone_config["zones"][zone_index]
+    selected_config = dict(zone_config)
+    selected_config["zones"] = [zone]
+    zone_assigner = ZoneAssigner(selected_config)
+    show_video = getattr(args, "show_video", False)
+    overlay_assigner = ZoneAssigner(zone_config) if show_video else None
+    next_report = clock() + args.report_interval
+    last_prediction = None
+    last_prediction_at = None
+    last_status = None
+    checked_frame_size = None
+    interrupted = False
+    display_window_created = False
+
+    output_fn(f"\nCamera No    : {args.camera_id}")
+    output_fn(f"Selected Zone: Zone {zone_index + 1} - {zone['name']}")
+    output_fn("\nTimestamp            Camera     Frame No    Crowd Count  Status")
+
+    try:
+        while True:
+            (
+                sequence,
+                frame,
+                _,
+                camera_status,
+                reader_finished,
+                failure_reason,
+            ) = reader.get_latest(last_sequence, timeout=0.1)
+            current_status = (
+                "DISCONNECTED"
+                if reader_finished and camera_status == "CONNECTED"
+                else camera_status
+            )
+            if sequence > last_sequence:
+                last_sequence = sequence
+            if camera_status != last_status:
+                if camera_status in {"CONNECTED", "RECONNECTING", "DISCONNECTED"}:
+                    output_fn(f"RTSP status: {camera_status}")
+                last_status = camera_status
+
+            prediction_updated = False
+            if (
+                frame is not None
+                and (sequence - 1) % args.frame_skip == 0
+            ):
+                if checked_frame_size != frame.shape[:2]:
+                    warn_if_camera_frame_changed(zone_config, frame)
+                    checked_frame_size = frame.shape[:2]
+                points, _, _, _ = prepare_and_infer(
+                    frame,
+                    model,
+                    args.threshold,
+                    args.max_long_edge,
+                )
+                counts = zone_assigner.assign(
+                    points,
+                    frame.shape[1],
+                    frame.shape[0],
+                    frame=frame,
+                )
+                last_prediction = (sequence, counts[zone["name"]])
+                prediction_updated = True
+                if show_video:
+                    display_frame = frame.copy()
+                    draw_head_points(
+                        display_frame,
+                        points,
+                        marker_radius=getattr(args, "marker_radius", 2),
+                    )
+                    overlay_counts = overlay_assigner.assign(
+                        points,
+                        frame.shape[1],
+                        frame.shape[0],
+                        frame=frame,
+                    )
+                    draw_zone_overlay(
+                        display_frame,
+                        zone_config,
+                        {
+                            "zone_counts": overlay_counts,
+                            "total": sum(overlay_counts.values()),
+                        },
+                        None,
+                        0,
+                    )
+                    if not display_window_created:
+                        cv2.namedWindow(LIVE_WINDOW_NAME, cv2.WINDOW_NORMAL)
+                        display_window_created = True
+                    cv2.imshow(LIVE_WINDOW_NAME, display_frame)
+                    if cv2.waitKey(1) & 0xFF == ord("q"):
+                        return last_sequence, True
+
+            current_time = clock()
+            if prediction_updated:
+                last_prediction_at = current_time
+            if current_time >= next_report:
+                if last_prediction is None:
+                    frame_number, crowd_count = "N/A", "N/A"
+                    status = current_status
+                else:
+                    frame_number, crowd_count = last_prediction
+                    result_age = max(0.0, current_time - last_prediction_at)
+                    if current_status != "CONNECTED":
+                        status = current_status
+                    elif result_age < args.report_interval:
+                        status = "LIVE"
+                    else:
+                        status = f"STALE ({result_age:.1f}s)"
+                timestamp = wall_clock().strftime("%Y-%m-%d %H:%M:%S")
+                output_fn(
+                    f"{timestamp}  {args.camera_id:<10} "
+                    f"{frame_number!s:<11} {crowd_count!s:<12} {status}"
+                )
+                next_report += args.report_interval
+                while next_report <= current_time:
+                    next_report += args.report_interval
+
+            if reader_finished:
+                if failure_reason:
+                    output_fn(f"RTSP stopped: {failure_reason}")
+                return last_sequence, True
+    except KeyboardInterrupt:
+        interrupted = True
+    finally:
+        if interrupted:
+            output_fn(f"\nStopped monitoring zone '{zone['name']}'.")
+        if display_window_created:
+            cv2.destroyWindow(LIVE_WINDOW_NAME)
+    return last_sequence, False
+
+
+def select_logical_zone(zone_cameras, input_func=None, output_fn=print):
+    input_func = input_func or input
+    zone_names = list(zone_cameras)
+    output_fn("\nAvailable logical zones:")
+    for index, zone_name in enumerate(zone_names, start=1):
+        camera_names = ", ".join(
+            f"{camera['name']} ({camera['camera_id']})"
+            for camera in zone_cameras[zone_name]
+        )
+        output_fn(f"{index}. {zone_name} - Cameras: {camera_names}")
+    output_fn("Q. Quit")
+
+    while True:
+        try:
+            answer = input_func("Select a zone number (or Q to quit): ").strip()
+        except EOFError:
+            return None
+        if answer.lower() == "q":
+            return None
+        try:
+            selection = int(answer)
+        except ValueError:
+            output_fn("Invalid selection. Enter a listed zone number or Q.")
+            continue
+        if 1 <= selection <= len(zone_names):
+            return zone_names[selection - 1]
+        output_fn("Invalid selection. Enter a listed zone number or Q.")
+
+
+def _emit_monitor_table_rows(output_fn, rows, previous_row_count):
+    if output_fn is print and sys.stdout.isatty() and previous_row_count:
+        print(f"\033[{previous_row_count}A", end="")
+        for row in rows:
+            print(f"\033[2K{row}")
+        return
+    for row in rows:
+        output_fn(row)
+
+
+def monitor_cameras_for_zone(
+    args,
+    model,
+    cameras,
+    zone_name,
+    zone_number=None,
+    output_fn=print,
+    clock=time.monotonic,
+    wall_clock=datetime.now,
+):
+    monitors = []
+    for camera in cameras:
+        zone = next(
+            zone for zone in camera["zone_config"]["zones"]
+            if zone["name"] == zone_name
+        )
+        selected_config = dict(camera["zone_config"])
+        selected_config["zones"] = [zone]
+        monitors.append({
+            "camera": camera,
+            "zone": zone,
+            "sequence": camera["sequence"],
+            "assigner": ZoneAssigner(selected_config),
+            "overlay_assigner": (
+                ZoneAssigner(camera["zone_config"])
+                if args.show_video
+                else None
+            ),
+            "checked_frame_size": None,
+            "last_prediction": None,
+            "last_prediction_at": None,
+            "camera_status": "CONNECTING",
+            "finished": False,
+            "window_name": f"{LIVE_WINDOW_NAME} - {camera['camera_id']}",
+        })
+
+    selected_zone_label = (
+        f"Zone {zone_number} - {zone_name}"
+        if zone_number is not None
+        else zone_name
+    )
+    output_fn(f"\nSelected Zone: {selected_zone_label}")
+    output_fn("Associated Cameras:")
+    for monitor in monitors:
+        camera = monitor["camera"]
+        output_fn(f"- {camera['name']} ({camera['camera_id']})")
+    output_fn(
+        "\n## Timestamp            Camera (name / id)          "
+        "Frame No    Crowd Count  Status"
+    )
+    next_report = clock() + args.report_interval
+    interrupted = False
+    created_windows = set()
+    report_row_count = 0
+    quit_requested = False
+
+    try:
+        while True:
+            for monitor in monitors:
+                camera = monitor["camera"]
+                (
+                    sequence,
+                    frame,
+                    _,
+                    camera_status,
+                    reader_finished,
+                    failure_reason,
+                ) = camera["reader"].get_latest(monitor["sequence"], timeout=0)
+                if sequence > monitor["sequence"]:
+                    monitor["sequence"] = sequence
+                    camera["sequence"] = sequence
+                monitor["camera_status"] = camera_status
+
+                if (
+                    frame is not None
+                    and (sequence - 1) % args.frame_skip == 0
+                ):
+                    if monitor["checked_frame_size"] != frame.shape[:2]:
+                        report_row_count = 0
+                        warn_if_camera_frame_changed(
+                            camera["zone_config"],
+                            frame,
+                        )
+                        monitor["checked_frame_size"] = frame.shape[:2]
+                    points, _, _, _ = prepare_and_infer(
+                        frame,
+                        model,
+                        args.threshold,
+                        args.max_long_edge,
+                    )
+                    counts = monitor["assigner"].assign(
+                        points,
+                        frame.shape[1],
+                        frame.shape[0],
+                        frame=frame,
+                    )
+                    monitor["last_prediction"] = (
+                        sequence,
+                        counts[zone_name],
+                    )
+                    monitor["last_prediction_at"] = clock()
+                    if args.show_video:
+                        display_frame = frame.copy()
+                        draw_head_points(
+                            display_frame,
+                            points,
+                            marker_radius=getattr(args, "marker_radius", 2),
+                        )
+                        overlay_counts = monitor["overlay_assigner"].assign(
+                            points,
+                            frame.shape[1],
+                            frame.shape[0],
+                            frame=frame,
+                        )
+                        draw_zone_overlay(
+                            display_frame,
+                            camera["zone_config"],
+                            {
+                                "zone_counts": overlay_counts,
+                                "total": sum(overlay_counts.values()),
+                            },
+                            None,
+                            0,
+                        )
+                        if monitor["window_name"] not in created_windows:
+                            cv2.namedWindow(
+                                monitor["window_name"],
+                                cv2.WINDOW_NORMAL,
+                            )
+                            created_windows.add(monitor["window_name"])
+                        cv2.imshow(monitor["window_name"], display_frame)
+                        if cv2.waitKey(1) & 0xFF == ord("q"):
+                            quit_requested = True
+                            break
+
+                was_finished = monitor["finished"]
+                monitor["finished"] = reader_finished
+                if reader_finished and not was_finished and failure_reason:
+                    output_fn(
+                        f"{camera['name']} RTSP stopped: {failure_reason}"
+                    )
+                    report_row_count = 0
+
+            if quit_requested:
+                return True
+
+            current_time = clock()
+            reported = False
+            if current_time >= next_report:
+                timestamp = wall_clock().strftime("%Y-%m-%d %H:%M:%S")
+                all_cameras_finished = all(
+                    monitor["finished"] for monitor in monitors
+                )
+                rows = []
+                for monitor in monitors:
+                    camera = monitor["camera"]
+                    prediction = monitor["last_prediction"]
+                    if prediction is None:
+                        frame_number, crowd_count = "N/A", "N/A"
+                    else:
+                        frame_number, crowd_count = prediction
+                    if monitor["finished"]:
+                        status = (
+                            "DISCONNECTED"
+                            if monitor["camera_status"] == "CONNECTED"
+                            else monitor["camera_status"]
+                        )
+                    elif monitor["camera_status"] != "CONNECTED":
+                        status = monitor["camera_status"]
+                    elif prediction is None:
+                        status = "WAITING"
+                    else:
+                        result_age = max(
+                            0.0,
+                            current_time - monitor["last_prediction_at"],
+                        )
+                        if prediction[0] < monitor["sequence"]:
+                            status = "STALE (awaiting inference)"
+                        else:
+                            status = (
+                                "LIVE"
+                                if result_age < args.report_interval
+                                else f"STALE ({result_age:.1f}s)"
+                            )
+                    camera_label = (
+                        f"{camera['name']} ({camera['camera_id']})"
+                    )
+                    rows.append(
+                        f"{timestamp}  {camera_label:<28} "
+                        f"{frame_number!s:<11} {crowd_count!s:<12} {status}"
+                    )
+                report_lines = rows + [
+                    (
+                        "Monitoring stopped; all camera readers have finished."
+                        if all_cameras_finished
+                        else f"Next update in {args.report_interval:g} seconds..."
+                    )
+                ]
+                _emit_monitor_table_rows(
+                    output_fn,
+                    report_lines,
+                    report_row_count,
+                )
+                report_row_count = len(report_lines)
+                next_report += args.report_interval
+                while next_report <= current_time:
+                    next_report += args.report_interval
+                reported = True
+
+            if reported and all(monitor["finished"] for monitor in monitors):
+                return True
+            time.sleep(0.01)
+    except KeyboardInterrupt:
+        interrupted = True
+    finally:
+        if interrupted:
+            output_fn(f"\nStopped monitoring zone '{zone_name}'.")
+        for window_name in created_windows:
+            cv2.destroyWindow(window_name)
+    return False
+
+
+def run_interactive_cameras(
+    args,
+    model,
+    cameras,
+    input_func=None,
+    output_fn=print,
+):
+    if not ffmpeg_backend_available():
+        raise RuntimeError(
+            "RTSP mode requires OpenCV built with the FFmpeg video backend."
+        )
+    if not hasattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC") or not hasattr(
+        cv2, "CAP_PROP_READ_TIMEOUT_MSEC"
+    ):
+        raise RuntimeError(
+            "This OpenCV version lacks bounded FFmpeg open/read timeouts. "
+            "Upgrade OpenCV to use RTSP mode safely."
+        )
+    if not cameras:
+        raise ValueError("At least one enabled camera is required.")
+    args.show_video = False
+
+    zones_by_name = {}
+    for camera in cameras:
+        zone_config = camera.get("zone_config")
+        if zone_config is None or not zone_config["zones"]:
+            output_fn(
+                f"No zones configured for camera '{camera['camera_id']}'. "
+                "Annotate zones before starting monitoring."
+            )
+            continue
+        for zone in zone_config["zones"]:
+            zones_by_name.setdefault(zone["name"], []).append(camera)
+    if not zones_by_name:
+        raise ValueError(
+            "Interactive zone monitoring requires saved zones for at least "
+            "one enabled camera."
+        )
+
+    os.environ.setdefault(
+        "OPENCV_FFMPEG_CAPTURE_OPTIONS",
+        "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay",
+    )
+    started_readers = []
+    try:
+        for camera in cameras:
+            if (
+                camera.get("zone_config") is None
+                or not camera["zone_config"]["zones"]
+            ):
+                continue
+            camera["sequence"] = 0
+            try:
+                camera["reader"] = LatestFrameReader(
+                    camera["rtsp_url"],
+                    args.reconnect_interval,
+                    args.max_reconnect_attempts,
+                    args.open_timeout_ms,
+                    args.read_timeout_ms,
+                )
+                camera["reader"].start()
+            except (OSError, RuntimeError) as error:
+                camera.pop("reader", None)
+                output_fn(
+                    f"Could not start camera '{camera['name']}': "
+                    f"{type(error).__name__}."
+                )
+                continue
+            started_readers.append(camera["reader"])
+            output_fn(
+                f"Connecting to camera '{camera['name']}' "
+                f"({camera['camera_id']})..."
+            )
+        if not started_readers:
+            raise RuntimeError(
+                "No camera with a configured zone could start an RTSP reader."
+            )
+
+        args.show_video = select_monitoring_mode(
+            input_func=input_func,
+            output_fn=output_fn,
+            terminal_only=args.terminal_only,
+            live_video=args.live_video,
+        )
+        if args.show_video is None:
+            output_fn("Application terminated.")
+            return
+        if args.show_video:
+            validate_display_environment()
+
+        while True:
+            zone_name = select_logical_zone(
+                zones_by_name,
+                input_func=input_func,
+                output_fn=output_fn,
+            )
+            if zone_name is None:
+                break
+            selected_cameras = [
+                camera
+                for camera in zones_by_name[zone_name]
+                if camera.get("reader") in started_readers
+            ]
+            if not selected_cameras:
+                output_fn(
+                    f"No active RTSP readers are available for zone "
+                    f"'{zone_name}'."
+                )
+                continue
+            should_exit = monitor_cameras_for_zone(
+                args,
+                model,
+                selected_cameras,
+                zone_name,
+                zone_number=list(zones_by_name).index(zone_name) + 1,
+                output_fn=output_fn,
+            )
+            if should_exit:
+                break
+    except KeyboardInterrupt:
+        output_fn("\nApplication interrupted.")
+    finally:
+        stop_errors = []
+        for camera in cameras:
+            reader = camera.get("reader")
+            if reader in started_readers and not reader.stop():
+                stop_errors.append(camera["camera_id"])
+        if args.show_video:
+            cv2.destroyAllWindows()
+        if stop_errors:
+            raise RuntimeError(
+                "RTSP frame readers did not stop within their configured "
+                "timeouts: " + ", ".join(stop_errors)
+            )
+        output_fn("Application terminated.")
+
+
+def run_interactive_rtsp(
+    args,
+    model,
+    source,
+    capture_factory=None,
+    input_func=None,
+    output_fn=print,
+):
+    if not ffmpeg_backend_available():
+        raise RuntimeError(
+            "RTSP mode requires OpenCV built with the FFmpeg video backend."
+        )
+    if not hasattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC") or not hasattr(
+        cv2, "CAP_PROP_READ_TIMEOUT_MSEC"
+    ):
+        raise RuntimeError(
+            "This OpenCV version lacks bounded FFmpeg open/read timeouts. "
+            "Upgrade OpenCV to use RTSP mode safely."
+        )
+    zone_config = getattr(args, "zone_config", None)
+    if zone_config is None or not zone_config["zones"]:
+        raise ValueError(
+            "Interactive zone monitoring requires at least one configured zone."
+        )
+
+    os.environ.setdefault(
+        "OPENCV_FFMPEG_CAPTURE_OPTIONS",
+        "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay",
+    )
+    reader = LatestFrameReader(
+        source,
+        args.reconnect_interval,
+        args.max_reconnect_attempts,
+        args.open_timeout_ms,
+        args.read_timeout_ms,
+        capture_factory=capture_factory,
+    )
+    last_sequence = 0
+    reader.start()
+    try:
+        output_fn("Connecting to RTSP camera...")
+        last_connection_status = None
+        while True:
+            (
+                _,
+                frame,
+                _,
+                camera_status,
+                reader_finished,
+                failure_reason,
+            ) = reader.get_latest(0, timeout=0.1)
+            if frame is not None:
+                output_fn(
+                    f"Connected to camera {args.camera_id}: "
+                    f"{frame.shape[1]}x{frame.shape[0]}."
+                )
+                break
+            if reader_finished:
+                if failure_reason:
+                    output_fn(f"RTSP stopped: {failure_reason}")
+                return
+            if (
+                camera_status == "RECONNECTING"
+                and camera_status != last_connection_status
+            ):
+                output_fn("RTSP connection lost; retrying...")
+            last_connection_status = camera_status
+
+        while True:
+            selected_index = select_zone(
+                zone_config,
+                args.camera_id,
+                input_func=input_func,
+                output_fn=output_fn,
+            )
+            if selected_index is None:
+                break
+            last_sequence, reader_finished = monitor_selected_zone(
+                args,
+                model,
+                reader,
+                zone_config,
+                selected_index,
+                last_sequence,
+                output_fn=output_fn,
+            )
+            if reader_finished:
+                break
+    except KeyboardInterrupt:
+        output_fn("\nApplication interrupted.")
+    finally:
+        try:
+            stopped = reader.stop()
+        finally:
+            if getattr(args, "show_video", False):
+                cv2.destroyAllWindows()
+        if not stopped:
+            raise RuntimeError(
+                "RTSP frame reader did not stop within its configured timeouts."
+            )
+        output_fn("Application terminated.")
+
+
 def main():
     args = parse_args()
     if not 0.0 <= args.threshold <= 1.0:
@@ -1813,6 +2551,8 @@ def main():
         raise ValueError("--frame-skip must be at least 1.")
     if not math.isfinite(args.duration) or args.duration < 0:
         raise ValueError("--duration must be a finite, non-negative number of seconds.")
+    if not math.isfinite(args.report_interval) or args.report_interval <= 0:
+        raise ValueError("--report-interval must be a positive finite number of seconds.")
     if not math.isfinite(args.reconnect_interval) or args.reconnect_interval < 0:
         raise ValueError("--reconnect-interval must be finite and non-negative.")
     if args.max_reconnect_attempts < 1:
@@ -1831,6 +2571,17 @@ def main():
         raise ValueError("Display dimensions must be positive.")
     if args.mode != "rtsp" and args.display_width is not None:
         raise ValueError("Display dimensions are only supported in RTSP mode.")
+    if args.interactive_zones and args.mode != "rtsp":
+        raise ValueError("--interactive-zones is only supported in RTSP mode.")
+
+    args.show_video = False
+    if args.interactive_zones:
+        args.show_video = select_monitoring_mode()
+        if args.show_video is None:
+            print("Application terminated.")
+            return
+        if args.show_video:
+            validate_display_environment()
 
     checkpoint_path = args.checkpoint.resolve()
     if not checkpoint_path.is_file():
@@ -1839,11 +2590,16 @@ def main():
     device = resolve_device(args.device)
 
     if args.mode == "rtsp":
-        if args.duration == 0 and args.max_frames == 0 and args.no_display:
-            print(
-                "RTSP monitoring has no duration or frame limit and no display; "
-                "press Ctrl+C to stop."
+        if args.interactive_zones and (args.record or args.output is not None):
+            raise ValueError(
+                "--interactive-zones cannot be combined with --record or --output."
             )
+        if args.duration == 0 and args.max_frames == 0 and args.no_display:
+            if not args.interactive_zones:
+                print(
+                    "RTSP monitoring has no duration or frame limit and no display; "
+                    "press Ctrl+C to stop."
+                )
         if args.record and args.output is None:
             args.output = (
                 MODEL_ROOT / "outputs" / "rtsp" / "rtsp_crowd_count_output.mp4"
@@ -1856,18 +2612,26 @@ def main():
             raise RuntimeError(
                 "RTSP mode requires OpenCV built with the FFmpeg video backend."
             )
-        if not args.no_display:
+        if not args.no_display and not args.interactive_zones:
             validate_display_environment()
         if args.threads:
             torch.set_num_threads(args.threads)
         torch.set_num_interop_threads(1)
+        print_runtime_summary(checkpoint_path, device)
         model = load_model(checkpoint_path, device)
         if args.channels_last:
             if device.type != "cpu":
                 raise ValueError("--channels-last is only supported for CPU inference.")
             model.to(memory_format=torch.channels_last)
-        print_runtime_summary(checkpoint_path, device)
         print_device_summary(device)
+        if args.interactive_zones:
+            try:
+                run_interactive_rtsp(args, model, source)
+            finally:
+                del model
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
+            return
         run_rtsp(args, model, source)
         return
 
@@ -1915,12 +2679,12 @@ def main():
     if args.threads:
         torch.set_num_threads(args.threads)
     torch.set_num_interop_threads(1)
+    print_runtime_summary(checkpoint_path, device)
     model = load_model(checkpoint_path, device)
     if args.channels_last:
         if device.type != "cpu":
             raise ValueError("--channels-last is only supported for CPU inference.")
         model.to(memory_format=torch.channels_last)
-    print_runtime_summary(checkpoint_path, device)
     print_device_summary(device)
 
     capture = cv2.VideoCapture(str(input_path))

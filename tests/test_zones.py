@@ -22,6 +22,7 @@ from inference.zones import (
     check_frame_compatibility,
     create_config,
     denormalize_polygon,
+    find_camera_config_path,
     load_camera_config,
     normalize_polygon,
     occupancy_details,
@@ -187,6 +188,18 @@ class ZonePersistenceTests(unittest.TestCase):
                 camera_config_path(temp_dir, "south entrance"),
             )
             self.assertEqual(load_camera_config(temp_dir, "north entrance")["zones"], config["zones"])
+
+    def test_existing_camera_config_is_found_by_camera_id_when_filename_is_legacy(self):
+        config = make_config()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "north-entrance.json"
+            path.write_text(json.dumps(config), encoding="utf-8")
+
+            self.assertEqual(
+                find_camera_config_path(temp_dir, "north entrance"),
+                path,
+            )
+            self.assertEqual(load_camera_config(temp_dir, "north entrance"), config)
 
     def test_saved_json_has_version_camera_frame_and_custom_zone_settings(self):
         config = make_config()

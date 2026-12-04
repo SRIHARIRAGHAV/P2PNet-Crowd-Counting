@@ -27,6 +27,8 @@ trained checkpoint are not replaced or retrained by the inference commands.
   retains source-frame dimensions independently of display resizing.
 - JSON examples for video and RTSP options. Camera URLs and credentials are
   supplied locally through environment variables, not committed config.
+- YAML-based multi-camera RTSP monitoring through `run_monitor.py`, with
+  configurable checkpoints, zones, and terminal/live modes.
 - Camera-specific polygon zones, exclusion masks, optional ground-plane
   homography, and four-second median occupancy publication. These functions
   are optional and do not alter model weights or inference architecture.
@@ -58,6 +60,14 @@ P2PNet/
 The raw datasets, local video files, model checkpoints, virtual environments,
 and generated results are intentionally excluded from Git by default. The
 provided park video and image examples are not included in a clone.
+
+### Start configured RTSP monitoring
+
+Configure `configs/monitoring.yaml`, export its referenced RTSP URL environment
+variables, and create per-camera zone files using `annotate_zones.py`. Then run
+`python run_monitor.py`. The selected model checkpoint is read only from the
+YAML configuration; update `model.checkpoint` there to use a pretrained or
+fine-tuned checkpoint.
 
 ## Tested environment and requirements
 
@@ -435,6 +445,53 @@ and stops cleanly when you press `q` in the window. `Ctrl+C` is also supported.
   --checkpoint original_repo/weights/SHTechA.pth \
   --device cuda
 ```
+
+For interactive monitoring of one configured zone at a time, use
+`--interactive-zones`. At startup, choose terminal-only or live video with
+terminal reports. Both choices reuse the same RTSP connection and P2PNet model
+when switching zones; terminal reports are printed every five seconds by
+default. Terminal-only mode does not open a video window, and neither mode
+creates video/report files. The zone file must already exist for the camera
+identifier selected by `--camera-id` (or the source-derived identifier if
+omitted).
+
+```bash
+.venv-py310/bin/python -u predict_video.py \
+  --mode rtsp \
+  --source-env P2PNET_RTSP_URL \
+  --camera-id "Camera 1" \
+  --zone-config-dir configs/cameras \
+  --checkpoint original_repo/weights/SHTechA.pth \
+  --device cuda \
+  --interactive-zones \
+  --report-interval 5
+```
+
+Select monitoring mode, then a numbered zone in the terminal; `Q` exits, and
+`Ctrl+C` during monitoring returns to zone selection without reconnecting.
+Use `--report-interval <seconds>` to change the reporting cadence.
+
+For multi-camera monitoring, `run_monitor.py` reads camera identifiers, names,
+and RTSP URL environment-variable references from `configs/monitoring.yaml`.
+It loads one existing per-camera JSON zone file for each configured camera.
+Zones with exactly matching names across those files are treated as the same
+logical zone; each camera keeps its own polygon and count. The launcher loads
+the configured checkpoint once and shares that model across camera readers.
+Override the YAML checkpoint with `--checkpoint`:
+
+```bash
+python3 run_monitor.py \
+  --config configs/monitoring.yaml \
+  --checkpoint outputs/finetuning_jhu/run02/checkpoints/best_mae.pth
+```
+
+The existing zone JSON format stores `camera_id` at the root and each
+camera-specific zone's `name` and normalized `polygon` under `zones`. Zone
+names are the logical association key; numeric labels in the menu are display
+ordinals. `configs/cameras/` is not created automatically: annotate each
+camera from a local snapshot or video before monitoring. The launcher prints
+the exact expected zone-file path and an annotation command when files are
+missing.
 
 For optional annotated recording or a bounded 5-minute run:
 

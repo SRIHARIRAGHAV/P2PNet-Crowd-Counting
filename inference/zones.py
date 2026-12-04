@@ -192,9 +192,36 @@ def camera_config_path(config_dir, camera_id):
     return Path(config_dir) / _unique_camera_filename(camera_id)
 
 
+def find_camera_config_path(config_dir, camera_id):
+    expected_path = camera_config_path(config_dir, camera_id)
+    if expected_path.is_file():
+        return expected_path
+
+    config_dir = Path(config_dir)
+    if not config_dir.is_dir():
+        return None
+    matches = []
+    for path in sorted(config_dir.glob("*.json")):
+        try:
+            with path.open("r", encoding="utf-8") as config_file:
+                config = json.load(config_file)
+        except (OSError, json.JSONDecodeError) as error:
+            raise ValueError(
+                f"Could not read camera configuration file '{path}': {error}"
+            ) from error
+        if isinstance(config, dict) and config.get("camera_id") == camera_id:
+            matches.append(path)
+    if len(matches) > 1:
+        raise ValueError(
+            f"Multiple camera configuration files declare camera_id "
+            f"'{camera_id}': " + ", ".join(str(path) for path in matches)
+        )
+    return matches[0] if matches else None
+
+
 def load_camera_config(config_dir, camera_id):
-    path = camera_config_path(config_dir, camera_id)
-    if not path.is_file():
+    path = find_camera_config_path(config_dir, camera_id)
+    if path is None:
         return None
     with path.open("r", encoding="utf-8") as config_file:
         config = json.load(config_file)

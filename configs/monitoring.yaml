@@ -1,0 +1,24 @@
+model:
+  checkpoint: outputs/finetuning_jhu/run02/checkpoints/best_mae.pth
+  device: auto
+
+monitoring:
+  report_interval: 5
+  interactive_zones: true
+  zone_config_dir: configs/cameras
+  terminal_only: true
+  live_video: true
+
+inference:
+  threshold: 0.5
+  frame_skip: 1
+
+cameras:
+  - camera_id: "Camera 1"
+    name: "Main Entrance"
+    rtsp_url: "${CAMERA_1_RTSP_URL}"
+    enabled: true
+  - camera_id: "Camera 2"
+    name: "Reception"
+    rtsp_url: "${CAMERA_2_RTSP_URL}"
+    enabled: true
