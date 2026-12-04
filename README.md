@@ -63,10 +63,11 @@ provided park video and image examples are not included in a clone.
 
 ### Start configured RTSP monitoring
 
-Configure `configs/monitoring.yaml`, export its referenced RTSP URL environment
-variables, and create per-camera zone files using `annotate_zones.py`. Then run
-`python run_monitor.py`. The selected model checkpoint is read only from the
-YAML configuration; update `model.checkpoint` there to use a pretrained or
+Configure camera URLs through environment variables referenced in
+`configs/monitoring.yaml`, and run `python run_monitor.py`. Select Live Video,
+then select a monitoring group to see every enabled member camera in one
+dashboard. Four cameras appear in a 2x2 grid. The selected checkpoint comes
+from the YAML; update `model.checkpoint` there to use a pretrained or
 fine-tuned checkpoint.
 
 ## Tested environment and requirements
@@ -477,12 +478,14 @@ Select monitoring mode, then a numbered zone in the terminal; `Q` exits, and
 `Ctrl+C` during monitoring returns to zone selection without reconnecting.
 Use `--report-interval <seconds>` to change the reporting cadence.
 
-For multi-camera monitoring, `run_monitor.py` reads camera identifiers, names,
-and RTSP URL environment-variable references from `configs/monitoring.yaml`.
-It loads one existing per-camera JSON zone file for each configured camera.
-Zones with exactly matching names across those files are treated as the same
-logical zone; each camera keeps its own polygon and count. The launcher loads
-the configured checkpoint once and shares that model across camera readers.
+For multi-camera monitoring, `run_monitor.py` reads `monitoring_zones` and
+camera identifiers, names, and RTSP URL environment-variable references from
+`configs/monitoring.yaml`. Add camera IDs to a group's `camera_ids` list to
+include them; a camera can be in multiple groups. A selected group is distinct
+from the individual camera-specific polygon zones. Each camera uses its own
+saved polygon configuration, and a camera without one remains visible with an
+unavailable count. The launcher loads the configured checkpoint once and
+shares that model across independent latest-frame readers.
 Override the YAML checkpoint with `--checkpoint`:
 
 ```bash
@@ -492,12 +495,14 @@ python3 run_monitor.py \
 ```
 
 The existing zone JSON format stores `camera_id` at the root and each
-camera-specific zone's `name` and normalized `polygon` under `zones`. Zone
-names are the logical association key; numeric labels in the menu are display
-ordinals. `configs/cameras/` is not created automatically: annotate each
-camera from a local snapshot or video before monitoring. The launcher prints
-the exact expected zone-file path and an annotation command when files are
-missing.
+camera-specific zone's `name` and normalized `polygon` under `zones`.
+Predictions are assigned to at most one polygon per camera using the existing
+first-match policy. Each camera's displayed count sums its polygon counts;
+the selected group's total sums those camera counts. It does not deduplicate
+people observed by multiple cameras. `configs/cameras/` is git-ignored; create
+camera polygons from a local snapshot or video with `annotate_zones.py`.
+Missing or malformed polygon files are reported per camera without preventing
+other feeds from running.
 
 For optional annotated recording or a bounded 5-minute run:
 

@@ -2056,6 +2056,46 @@ def select_logical_zone(zone_cameras, input_func=None, output_fn=print):
         output_fn("Invalid selection. Enter a listed zone number or Q.")
 
 
+def select_monitoring_zone(
+    monitoring_zones,
+    cameras,
+    input_func=None,
+    output_fn=print,
+):
+    input_func = input_func or input
+    cameras_by_id = {camera["camera_id"]: camera for camera in cameras}
+    output_fn("\nAvailable monitoring zones:")
+    for index, zone in enumerate(monitoring_zones, start=1):
+        members = []
+        for camera_id in zone["camera_ids"]:
+            camera = cameras_by_id.get(camera_id)
+            if camera is None:
+                members.append(f"{camera_id} (disabled)")
+            else:
+                members.append(f"{camera['name']} ({camera_id})")
+        output_fn(
+            f"{index}. {zone['id']} - {zone['name']} | Cameras: "
+            + ", ".join(members)
+        )
+    output_fn("Q. Quit")
+
+    while True:
+        try:
+            answer = input_func("Select a monitoring zone number (or Q to quit): ").strip()
+        except EOFError:
+            return None
+        if answer.lower() == "q":
+            return None
+        try:
+            selection = int(answer)
+        except ValueError:
+            output_fn("Invalid selection. Enter a listed zone number or Q.")
+            continue
+        if 1 <= selection <= len(monitoring_zones):
+            return monitoring_zones[selection - 1]
+        output_fn("Invalid selection. Enter a listed zone number or Q.")
+
+
 def _emit_monitor_table_rows(output_fn, rows, previous_row_count):
     if output_fn is print and sys.stdout.isatty() and previous_row_count:
         print(f"\033[{previous_row_count}A", end="")
@@ -2064,6 +2104,272 @@ def _emit_monitor_table_rows(output_fn, rows, previous_row_count):
         return
     for row in rows:
         output_fn(row)
+
+
+def camera_grid_shape(camera_count):
+    if type(camera_count) is not int or camera_count < 1:
+        raise ValueError("A camera dashboard requires at least one camera.")
+    if camera_count == 1:
+        return 1, 1
+    if camera_count == 2:
+        return 1, 2
+    if camera_count <= 4:
+        return 2, 2
+    columns = math.ceil(math.sqrt(camera_count))
+    return math.ceil(camera_count / columns), columns
+
+
+def _draw_dashboard_text(image, text, origin, max_width, scale, color, thickness=1):
+    while text and cv2.getTextSize(
+        text,
+        cv2.FONT_HERSHEY_SIMPLEX,
+        scale,
+        thickness,
+    )[0][0] > max_width:
+        text = text[:-1]
+    if text:
+        cv2.putText(
+            image,
+            text,
+            origin,
+            cv2.FONT_HERSHEY_SIMPLEX,
+            scale,
+            color,
+            thickness,
+            cv2.LINE_AA,
+        )
+
+
+def _draw_camera_polygons(frame, config):
+    if config is None:
+        return
+    height, width = frame.shape[:2]
+    colors = (
+        (40, 220, 40),
+        (255, 170, 30),
+        (220, 80, 240),
+        (30, 210, 230),
+        (255, 90, 90),
+    )
+    for index, zone in enumerate(config["zones"]):
+        polygon = np.asarray(
+            [
+                (round(x * width), round(y * height))
+                for x, y in zone["polygon"]
+            ],
+            dtype=np.int32,
+        )
+        cv2.polylines(
+            frame,
+            [polygon],
+            True,
+            colors[index % len(colors)],
+            2,
+            cv2.LINE_AA,
+        )
+    for exclusion in config.get("exclusion_regions", []):
+        polygon = np.asarray(
+            [
+                (round(x * width), round(y * height))
+                for x, y in exclusion["polygon"]
+            ],
+            dtype=np.int32,
+        )
+        cv2.polylines(frame, [polygon], True, (0, 0, 255), 2, cv2.LINE_AA)
+    if config.get("floor_boundary") is not None:
+        polygon = np.asarray(
+            [
+                (round(x * width), round(y * height))
+                for x, y in config["floor_boundary"]
+            ],
+            dtype=np.int32,
+        )
+        cv2.polylines(frame, [polygon], True, (255, 255, 0), 2, cv2.LINE_AA)
+
+
+def zone_camera_count_summary(monitors):
+    camera_ids = set()
+    counts = []
+    unavailable = 0
+    for monitor in monitors:
+        camera_id = monitor["camera"]["camera_id"]
+        if camera_id in camera_ids:
+            raise ValueError(
+                f"Camera '{camera_id}' appears more than once in this monitoring zone."
+            )
+        camera_ids.add(camera_id)
+        prediction = monitor.get("last_prediction")
+        if prediction is None:
+            unavailable += 1
+        else:
+            counts.append(prediction[1])
+    return (sum(counts) if counts else None), unavailable
+
+
+def render_camera_dashboard(
+    zone_id,
+    zone_name,
+    monitors,
+    total_count,
+    unavailable_count,
+    display_bounds=None,
+):
+    rows, columns = camera_grid_shape(len(monitors))
+    max_width, max_height = display_bounds or available_display_bounds()
+    max_width = max(1, int(max_width))
+    max_height = max(1, int(max_height))
+    header_height = min(66, max(48, int(max_height * 0.09)))
+    tile_width = max(1, max_width // columns)
+    tile_height = max(1, (max_height - header_height) // rows)
+    canvas_height = header_height + tile_height * rows
+    canvas_width = tile_width * columns
+    if canvas_height < max_height:
+        canvas_height = max_height
+    if canvas_width < max_width:
+        canvas_width = max_width
+    title_height = min(44, max(25, tile_height // 6))
+    footer_height = min(32, max(22, tile_height // 7))
+    video_height = max(1, tile_height - title_height - footer_height)
+    canvas = np.zeros(
+        (canvas_height, canvas_width, 3),
+        dtype=np.uint8,
+    )
+    canvas[:] = (24, 24, 24)
+    total_text = (
+        "N/A"
+        if total_count is None
+        else f"{total_count} people"
+        + (
+            f" (partial; {unavailable_count} unavailable)"
+            if unavailable_count
+            else ""
+        )
+    )
+    cv2.putText(
+        canvas,
+        f"LIVE VIDEO | {zone_id}: {zone_name}",
+        (12, min(25, header_height - 4)),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.62,
+        (255, 255, 255),
+        2,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        canvas,
+        f"TOTAL ZONE OCCUPANCY: {total_text}",
+        (12, min(51, header_height - 4)),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.5,
+        (0, 220, 255),
+        1,
+        cv2.LINE_AA,
+    )
+
+    for index, monitor in enumerate(monitors):
+        row, column = divmod(index, columns)
+        x0 = column * tile_width
+        y0 = header_height + row * tile_height
+        tile = np.full(
+            (tile_height, tile_width, 3),
+            (38, 38, 38),
+            dtype=np.uint8,
+        )
+        cv2.rectangle(
+            tile,
+            (0, 0),
+            (tile_width - 1, tile_height - 1),
+            (95, 95, 95),
+            1,
+        )
+        camera = monitor["camera"]
+        scale = max(0.25, min(0.48, tile_width / 1400.0))
+        title = f"{camera['name']} | {camera['camera_id']}"
+        _draw_dashboard_text(
+            tile,
+            title,
+            (8, min(18, tile_height - 2)),
+            tile_width - 16,
+            scale,
+            (255, 255, 255),
+        )
+        status = monitor.get("display_status", "CONNECTING")
+        status_color = (
+            (80, 225, 100)
+            if status == "CONNECTED"
+            else (0, 190, 255)
+            if status in {"CONNECTING", "RECONNECTING"}
+            else (70, 70, 255)
+        )
+        _draw_dashboard_text(
+            tile,
+            f"STATUS: {status}",
+            (8, min(38, tile_height - 2)),
+            tile_width - 16,
+            scale,
+            status_color,
+        )
+        frame = monitor.get("latest_frame")
+        if frame is None:
+            message = monitor.get("failure_reason") or monitor.get(
+                "display_error",
+                "Waiting for a camera frame.",
+            )
+            cv2.putText(
+                tile,
+                "VIDEO UNAVAILABLE",
+                (8, title_height + min(26, video_height)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                scale,
+                (90, 90, 255),
+                1,
+                cv2.LINE_AA,
+            )
+            _draw_dashboard_text(
+                tile,
+                message,
+                (8, min(tile_height - footer_height - 4, title_height + 48)),
+                tile_width - 16,
+                max(0.22, scale * 0.8),
+                (220, 220, 220),
+            )
+        else:
+            display_frame = frame.copy()
+            _draw_camera_polygons(
+                display_frame,
+                camera.get("zone_config"),
+            )
+            points = monitor.get("last_points")
+            if points is not None:
+                draw_head_points(
+                    display_frame,
+                    points,
+                    marker_radius=monitor.get("marker_radius", 2),
+                )
+            video, _ = fit_frame_to_display(
+                display_frame,
+                (tile_width, video_height),
+            )
+            tile[title_height:title_height + video_height] = video
+
+        count = monitor.get("count")
+        count_text = "N/A" if count is None else str(count)
+        inference_ms = monitor.get("inference_ms")
+        performance = (
+            "inference pending"
+            if inference_ms is None
+            else f"{inference_ms:.1f} ms / {1000.0 / max(inference_ms, 0.01):.1f} FPS"
+        )
+        _draw_dashboard_text(
+            tile,
+            f"FRAME: {monitor.get('sequence', 'N/A')} | COUNT: {count_text} | {performance}",
+            (8, tile_height - 6),
+            tile_width - 16,
+            max(0.22, scale * 0.85),
+            (0, 220, 255),
+        )
+        canvas[y0:y0 + tile_height, x0:x0 + tile_width] = tile
+    return canvas
 
 
 def monitor_cameras_for_zone(
@@ -2076,56 +2382,85 @@ def monitor_cameras_for_zone(
     clock=time.monotonic,
     wall_clock=datetime.now,
 ):
+    is_monitoring_group = isinstance(zone_name, dict)
+    if is_monitoring_group:
+        monitoring_zone = zone_name
+        zone_id = monitoring_zone["id"]
+        display_zone_name = monitoring_zone["name"]
+    else:
+        display_zone_name = zone_name
+        zone_id = f"Zone {zone_number}" if zone_number is not None else zone_name
+
     monitors = []
+    camera_ids = set()
     for camera in cameras:
-        zone = next(
-            zone for zone in camera["zone_config"]["zones"]
-            if zone["name"] == zone_name
-        )
-        selected_config = dict(camera["zone_config"])
-        selected_config["zones"] = [zone]
+        camera_id = camera["camera_id"]
+        if camera_id in camera_ids:
+            raise ValueError(
+                    f"Camera '{camera_id}' appears more than once in this monitoring zone."
+            )
+        camera_ids.add(camera_id)
+        zone_config = camera.get("zone_config")
+        zone = None
+        if zone_config and zone_config["zones"]:
+            if is_monitoring_group:
+                selected_config = zone_config
+            else:
+                zone = next(
+                    zone for zone in zone_config["zones"]
+                    if zone["name"] == zone_name
+                )
+                selected_config = dict(zone_config)
+                selected_config["zones"] = [zone]
+            assigner = ZoneAssigner(selected_config)
+        else:
+            assigner = None
         monitors.append({
             "camera": camera,
+            "zone_config": zone_config,
             "zone": zone,
-            "sequence": camera["sequence"],
-            "assigner": ZoneAssigner(selected_config),
-            "overlay_assigner": (
-                ZoneAssigner(camera["zone_config"])
-                if args.show_video
-                else None
-            ),
+            "sequence": camera.get("sequence", 0),
+            "assigner": assigner,
             "checked_frame_size": None,
             "last_prediction": None,
             "last_prediction_at": None,
+            "last_points": None,
+            "inference_ms": None,
+            "inference_error": None,
+            "latest_frame": None,
             "camera_status": "CONNECTING",
+            "display_status": "CONNECTING",
+            "display_error": (
+                "No camera-specific polygon configuration."
+                if assigner is None
+                else None
+            ),
+            "failure_reason": camera.get("reader_start_error"),
             "finished": False,
-            "window_name": f"{LIVE_WINDOW_NAME} - {camera['camera_id']}",
+            "count": None,
+            "marker_radius": getattr(args, "marker_radius", 2),
         })
 
-    selected_zone_label = (
-        f"Zone {zone_number} - {zone_name}"
-        if zone_number is not None
-        else zone_name
-    )
+    selected_zone_label = f"{zone_id} - {display_zone_name}"
     output_fn(f"\nSelected Zone: {selected_zone_label}")
     output_fn("Associated Cameras:")
     for monitor in monitors:
         camera = monitor["camera"]
         output_fn(f"- {camera['name']} ({camera['camera_id']})")
-    output_fn(
-        "\n## Timestamp            Camera (name / id)          "
-        "Frame No    Crowd Count  Status"
-    )
     next_report = clock() + args.report_interval
     interrupted = False
-    created_windows = set()
+    display_window_created = False
     report_row_count = 0
-    quit_requested = False
 
     try:
         while True:
             for monitor in monitors:
                 camera = monitor["camera"]
+                reader = camera.get("reader")
+                if reader is None:
+                    monitor["camera_status"] = "UNAVAILABLE"
+                    monitor["display_status"] = "UNAVAILABLE"
+                    continue
                 (
                     sequence,
                     frame,
@@ -2133,24 +2468,46 @@ def monitor_cameras_for_zone(
                     camera_status,
                     reader_finished,
                     failure_reason,
-                ) = camera["reader"].get_latest(monitor["sequence"], timeout=0)
+                ) = reader.get_latest(monitor["sequence"], timeout=0)
                 if sequence > monitor["sequence"]:
                     monitor["sequence"] = sequence
                     camera["sequence"] = sequence
+                    if frame is not None:
+                        monitor["latest_frame"] = frame
+                if failure_reason:
+                    monitor["failure_reason"] = failure_reason
+                if reader_finished and camera_status == "CONNECTED":
+                    camera_status = "DISCONNECTED"
                 monitor["camera_status"] = camera_status
+                monitor["finished"] = reader_finished
+
+                if monitor["assigner"] is None:
+                    monitor["display_status"] = (
+                        f"{camera_status} - NO ZONE CONFIG"
+                        if camera_status == "CONNECTED"
+                        else camera_status
+                    )
+                    continue
+                monitor["display_status"] = (
+                    "INFERENCE ERROR"
+                    if monitor["inference_error"]
+                    else camera_status
+                )
 
                 if (
-                    frame is not None
-                    and (sequence - 1) % args.frame_skip == 0
+                    frame is None
+                    or sequence <= 0
+                    or sequence <= monitor.get("last_inference_sequence", 0)
                 ):
-                    if monitor["checked_frame_size"] != frame.shape[:2]:
-                        report_row_count = 0
-                        warn_if_camera_frame_changed(
-                            camera["zone_config"],
-                            frame,
-                        )
-                        monitor["checked_frame_size"] = frame.shape[:2]
-                    points, _, _, _ = prepare_and_infer(
+                    continue
+                monitor["last_inference_sequence"] = sequence
+                if (sequence - 1) % args.frame_skip != 0:
+                    continue
+                if monitor["checked_frame_size"] != frame.shape[:2]:
+                    warn_if_camera_frame_changed(monitor["zone_config"], frame)
+                    monitor["checked_frame_size"] = frame.shape[:2]
+                try:
+                    points, inference_ms, _, _ = prepare_and_infer(
                         frame,
                         model,
                         args.threshold,
@@ -2162,129 +2519,112 @@ def monitor_cameras_for_zone(
                         frame.shape[0],
                         frame=frame,
                     )
-                    monitor["last_prediction"] = (
-                        sequence,
-                        counts[zone_name],
+                except (RuntimeError, ValueError, TypeError, IndexError, cv2.error) as error:
+                    monitor["inference_error"] = (
+                        f"{type(error).__name__}: {error}"
                     )
-                    monitor["last_prediction_at"] = clock()
-                    if args.show_video:
-                        display_frame = frame.copy()
-                        draw_head_points(
-                            display_frame,
-                            points,
-                            marker_radius=getattr(args, "marker_radius", 2),
-                        )
-                        overlay_counts = monitor["overlay_assigner"].assign(
-                            points,
-                            frame.shape[1],
-                            frame.shape[0],
-                            frame=frame,
-                        )
-                        draw_zone_overlay(
-                            display_frame,
-                            camera["zone_config"],
-                            {
-                                "zone_counts": overlay_counts,
-                                "total": sum(overlay_counts.values()),
-                            },
-                            None,
-                            0,
-                        )
-                        if monitor["window_name"] not in created_windows:
-                            cv2.namedWindow(
-                                monitor["window_name"],
-                                cv2.WINDOW_NORMAL,
-                            )
-                            created_windows.add(monitor["window_name"])
-                        cv2.imshow(monitor["window_name"], display_frame)
-                        if cv2.waitKey(1) & 0xFF == ord("q"):
-                            quit_requested = True
-                            break
-
-                was_finished = monitor["finished"]
-                monitor["finished"] = reader_finished
-                if reader_finished and not was_finished and failure_reason:
+                    monitor["display_status"] = "INFERENCE ERROR"
                     output_fn(
-                        f"{camera['name']} RTSP stopped: {failure_reason}"
+                        f"Inference failed for camera '{camera['camera_id']}' "
+                        f"({type(error).__name__}); other cameras remain active."
                     )
-                    report_row_count = 0
-
-            if quit_requested:
-                return True
+                else:
+                    count = sum(counts.values())
+                    monitor["last_prediction"] = (sequence, count)
+                    monitor["last_points"] = points.copy()
+                    monitor["count"] = count
+                    monitor["inference_ms"] = inference_ms
+                    monitor["last_prediction_at"] = clock()
+                    monitor["inference_error"] = None
+                    monitor["display_status"] = camera_status
 
             current_time = clock()
-            reported = False
-            if current_time >= next_report:
-                timestamp = wall_clock().strftime("%Y-%m-%d %H:%M:%S")
-                all_cameras_finished = all(
-                    monitor["finished"] for monitor in monitors
+            total_count, unavailable_count = zone_camera_count_summary(monitors)
+            if args.show_video:
+                dashboard = render_camera_dashboard(
+                    zone_id,
+                    display_zone_name,
+                    monitors,
+                    total_count,
+                    unavailable_count,
                 )
-                rows = []
+                if not display_window_created:
+                    cv2.namedWindow(LIVE_WINDOW_NAME, cv2.WINDOW_NORMAL)
+                    display_window_created = True
+                cv2.imshow(LIVE_WINDOW_NAME, dashboard)
+                if cv2.waitKey(1) & 0xFF == ord("q"):
+                    return True
+
+            if current_time >= next_report:
+                lines = [
+                    "=" * 50,
+                    f"LIVE MONITORING - {zone_id}",
+                    f"ZONE NAME: {display_zone_name}",
+                    "=" * 50,
+                    "",
+                ]
                 for monitor in monitors:
                     camera = monitor["camera"]
-                    prediction = monitor["last_prediction"]
-                    if prediction is None:
-                        frame_number, crowd_count = "N/A", "N/A"
-                    else:
-                        frame_number, crowd_count = prediction
-                    if monitor["finished"]:
-                        status = (
-                            "DISCONNECTED"
-                            if monitor["camera_status"] == "CONNECTED"
-                            else monitor["camera_status"]
-                        )
-                    elif monitor["camera_status"] != "CONNECTED":
-                        status = monitor["camera_status"]
-                    elif prediction is None:
-                        status = "WAITING"
-                    else:
-                        result_age = max(
-                            0.0,
-                            current_time - monitor["last_prediction_at"],
-                        )
-                        if prediction[0] < monitor["sequence"]:
-                            status = "STALE (awaiting inference)"
-                        else:
-                            status = (
-                                "LIVE"
-                                if result_age < args.report_interval
-                                else f"STALE ({result_age:.1f}s)"
-                            )
-                    camera_label = (
-                        f"{camera['name']} ({camera['camera_id']})"
+                    count = (
+                        "N/A"
+                        if monitor["count"] is None
+                        else str(monitor["count"])
                     )
-                    rows.append(
-                        f"{timestamp}  {camera_label:<28} "
-                        f"{frame_number!s:<11} {crowd_count!s:<12} {status}"
+                    status = {
+                        "CONNECTED": "Connected",
+                        "DISCONNECTED": "Disconnected",
+                        "RECONNECTING": "Reconnecting",
+                        "CONNECTING": "Connecting",
+                        "UNAVAILABLE": "Unavailable",
+                        "STOPPED": "Stopped",
+                    }.get(monitor["display_status"], monitor["display_status"])
+                    if monitor["inference_error"]:
+                        status = "Inference error"
+                    elif (
+                        monitor["assigner"] is None
+                        and monitor["camera_status"] == "CONNECTED"
+                    ):
+                        status = "Connected (no polygon config)"
+                    lines.append(
+                        f"{camera['camera_id']} | {camera['name']} | "
+                        f"Frame: {monitor['sequence']} | "
+                        f"Count: {count} | {status}"
                     )
-                report_lines = rows + [
-                    (
-                        "Monitoring stopped; all camera readers have finished."
-                        if all_cameras_finished
-                        else f"Next update in {args.report_interval:g} seconds..."
+                lines.extend(["", "-" * 50])
+                if total_count is None:
+                    total_line = (
+                        "TOTAL ZONE OCCUPANCY: N/A (no camera counts available)"
                     )
-                ]
-                _emit_monitor_table_rows(
-                    output_fn,
-                    report_lines,
-                    report_row_count,
-                )
-                report_row_count = len(report_lines)
+                elif unavailable_count:
+                    total_line = (
+                        f"TOTAL ZONE OCCUPANCY: {total_count} PEOPLE "
+                        f"(PARTIAL: {unavailable_count} camera count(s) unavailable)"
+                    )
+                else:
+                    total_line = (
+                        f"TOTAL ZONE OCCUPANCY: {total_count} PEOPLE"
+                    )
+                lines.extend([total_line, "-" * 50])
+                _emit_monitor_table_rows(output_fn, lines, report_row_count)
+                report_row_count = len(lines)
                 next_report += args.report_interval
                 while next_report <= current_time:
                     next_report += args.report_interval
-                reported = True
 
-            if reported and all(monitor["finished"] for monitor in monitors):
+            if (
+                not is_monitoring_group
+                and monitors
+                and all(monitor["finished"] for monitor in monitors)
+            ):
                 return True
             time.sleep(0.01)
     except KeyboardInterrupt:
         interrupted = True
     finally:
         if interrupted:
-            output_fn(f"\nStopped monitoring zone '{zone_name}'.")
-        for window_name in created_windows:
-            cv2.destroyWindow(window_name)
+            output_fn(f"\nStopped monitoring zone '{display_zone_name}'.")
+        if display_window_created:
+            cv2.destroyWindow(LIVE_WINDOW_NAME)
     return False
 
 
@@ -2294,6 +2634,7 @@ def run_interactive_cameras(
     cameras,
     input_func=None,
     output_fn=print,
+    monitoring_zones=None,
 ):
     if not ffmpeg_backend_available():
         raise RuntimeError(
@@ -2308,105 +2649,128 @@ def run_interactive_cameras(
         )
     if not cameras:
         raise ValueError("At least one enabled camera is required.")
-    args.show_video = False
+    args.show_video = select_monitoring_mode(
+        input_func=input_func,
+        output_fn=output_fn,
+        terminal_only=args.terminal_only,
+        live_video=args.live_video,
+    )
+    if args.show_video is None:
+        output_fn("Application terminated.")
+        return
+    if args.show_video:
+        validate_display_environment()
 
-    zones_by_name = {}
-    for camera in cameras:
-        zone_config = camera.get("zone_config")
-        if zone_config is None or not zone_config["zones"]:
-            output_fn(
-                f"No zones configured for camera '{camera['camera_id']}'. "
-                "Annotate zones before starting monitoring."
+    cameras_by_id = {camera["camera_id"]: camera for camera in cameras}
+    if monitoring_zones is None:
+        zones_by_name = {}
+        for camera in cameras:
+            zone_config = camera.get("zone_config")
+            if zone_config is None or not zone_config["zones"]:
+                output_fn(
+                    f"No zones configured for camera '{camera['camera_id']}'. "
+                    "Annotate zones before monitoring."
+                )
+                continue
+            for zone in zone_config["zones"]:
+                zones_by_name.setdefault(zone["name"], []).append(camera)
+        if not zones_by_name:
+            raise ValueError(
+                "Interactive zone monitoring requires saved zones for at "
+                "least one enabled camera."
             )
-            continue
-        for zone in zone_config["zones"]:
-            zones_by_name.setdefault(zone["name"], []).append(camera)
-    if not zones_by_name:
-        raise ValueError(
-            "Interactive zone monitoring requires saved zones for at least "
-            "one enabled camera."
-        )
+    elif not monitoring_zones:
+        raise ValueError("At least one monitoring zone must be configured.")
 
     os.environ.setdefault(
         "OPENCV_FFMPEG_CAPTURE_OPTIONS",
         "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay",
     )
     started_readers = []
-    try:
-        for camera in cameras:
-            if (
-                camera.get("zone_config") is None
-                or not camera["zone_config"]["zones"]
-            ):
-                continue
-            camera["sequence"] = 0
-            try:
-                camera["reader"] = LatestFrameReader(
-                    camera["rtsp_url"],
-                    args.reconnect_interval,
-                    args.max_reconnect_attempts,
-                    args.open_timeout_ms,
-                    args.read_timeout_ms,
-                )
-                camera["reader"].start()
-            except (OSError, RuntimeError) as error:
-                camera.pop("reader", None)
-                output_fn(
-                    f"Could not start camera '{camera['name']}': "
-                    f"{type(error).__name__}."
-                )
-                continue
-            started_readers.append(camera["reader"])
-            output_fn(
-                f"Connecting to camera '{camera['name']}' "
-                f"({camera['camera_id']})..."
-            )
-        if not started_readers:
-            raise RuntimeError(
-                "No camera with a configured zone could start an RTSP reader."
-            )
 
-        args.show_video = select_monitoring_mode(
-            input_func=input_func,
-            output_fn=output_fn,
-            terminal_only=args.terminal_only,
-            live_video=args.live_video,
-        )
-        if args.show_video is None:
-            output_fn("Application terminated.")
+    def start_camera(camera):
+        if camera.get("reader") is not None or camera.get("reader_start_error"):
             return
-        if args.show_video:
-            validate_display_environment()
+        camera["sequence"] = 0
+        try:
+            reader = LatestFrameReader(
+                camera["rtsp_url"],
+                args.reconnect_interval,
+                args.max_reconnect_attempts,
+                args.open_timeout_ms,
+                args.read_timeout_ms,
+            )
+            camera["reader"] = reader
+            reader.start()
+        except (OSError, RuntimeError) as error:
+            camera.pop("reader", None)
+            camera["reader_start_error"] = type(error).__name__
+            output_fn(
+                f"Could not start camera '{camera['name']}' "
+                f"({camera['camera_id']}): {type(error).__name__}."
+            )
+            return
+        started_readers.append(reader)
+        output_fn(
+            f"Connecting to camera '{camera['name']}' "
+            f"({camera['camera_id']})..."
+        )
 
-        while True:
-            zone_name = select_logical_zone(
-                zones_by_name,
-                input_func=input_func,
-                output_fn=output_fn,
-            )
-            if zone_name is None:
-                break
-            selected_cameras = [
-                camera
-                for camera in zones_by_name[zone_name]
-                if camera.get("reader") in started_readers
-            ]
-            if not selected_cameras:
-                output_fn(
-                    f"No active RTSP readers are available for zone "
-                    f"'{zone_name}'."
+    try:
+        if monitoring_zones is not None:
+            while True:
+                zone = select_monitoring_zone(
+                    monitoring_zones,
+                    cameras,
+                    input_func=input_func,
+                    output_fn=output_fn,
                 )
-                continue
-            should_exit = monitor_cameras_for_zone(
-                args,
-                model,
-                selected_cameras,
-                zone_name,
-                zone_number=list(zones_by_name).index(zone_name) + 1,
-                output_fn=output_fn,
-            )
-            if should_exit:
-                break
+                if zone is None:
+                    break
+                selected_cameras = [
+                    cameras_by_id[camera_id]
+                    for camera_id in zone["camera_ids"]
+                    if camera_id in cameras_by_id
+                ]
+                if not selected_cameras:
+                    output_fn(
+                        f"Monitoring zone '{zone['id']}' has no enabled cameras."
+                    )
+                    continue
+                for camera in selected_cameras:
+                    start_camera(camera)
+                should_exit = monitor_cameras_for_zone(
+                    args,
+                    model,
+                    selected_cameras,
+                    zone,
+                    zone_number=list(monitoring_zones).index(zone) + 1,
+                    output_fn=output_fn,
+                )
+                if should_exit:
+                    break
+        else:
+            while True:
+                zone_name = select_logical_zone(
+                    zones_by_name,
+                    input_func=input_func,
+                    output_fn=output_fn,
+                )
+                if zone_name is None:
+                    break
+                selected_cameras = zones_by_name[zone_name]
+                for camera in selected_cameras:
+                    start_camera(camera)
+                should_exit = monitor_cameras_for_zone(
+                    args,
+                    model,
+                    selected_cameras,
+                    zone_name,
+                    zone_number=list(zones_by_name).index(zone_name) + 1,
+                    output_fn=output_fn,
+                )
+                if should_exit:
+                    break
     except KeyboardInterrupt:
         output_fn("\nApplication interrupted.")
     finally:
