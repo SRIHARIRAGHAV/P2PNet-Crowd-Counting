@@ -282,18 +282,24 @@ the camera using your usual camera/NVR tools, then run:
 For a local reference video, add `--frame-index 120` (zero-based). The window
 supports these controls:
 
-- `z`, `x`, `f`: draw a zone, exclusion region, or floor boundary; click
-  vertices and press Enter to finish. A zone prompts for name, capacity, and
-  optional category.
+- `z`, `x`, `f`: draw a zone, exclusion region, or floor boundary. Click
+  vertices in order; click the first marker or press Enter to close the shape.
+  New zones are named `Zone N`, assigned a unique `zone_id`, and start with
+  capacity 20. No coordinates or JSON need to be entered.
 - Click inside a polygon to select it. Drag a vertex to edit the boundary;
-  press `m` to toggle whole-polygon movement. `n`, `c`, `k`, and `t` rename,
+  press `m` to toggle whole-polygon movement. Press `u` to undo a vertex,
+  `c` to clear points while drawing, or `r` to redraw the current polygon or
+  replace a selected zone. Outside drawing mode, `n`, `c`, `k`, and `t` rename,
   change capacity, change category, and set Low/Medium capacity thresholds.
 - `g`: mark at least four known image locations for ground calibration; press
   Enter and enter their corresponding ground-plane x/y coordinates. Use
   locations on one planar surface.
-- `d` deletes the selected item, `u` undoes a pending vertex, `p` previews the
-  complete JSON and overlap warnings, `s` previews and confirms a save, and
-  `q` exits without saving.
+- `d` deletes the selected item, `p` previews the configuration and overlap
+  warnings, `s` previews and confirms a save, and `q` exits without saving.
+
+Completed polygons are shown with a translucent fill. The editor validates
+vertex count, consecutive duplicates, self-intersections, zero area, and image
+bounds. Saves are atomic and retain existing zones for that camera.
 
 Each camera is stored as its own versioned JSON file under
 `configs/cameras/`. These local files are git-ignored. Zone and mask vertices

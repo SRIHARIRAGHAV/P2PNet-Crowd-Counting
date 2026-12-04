@@ -56,6 +56,11 @@ def validate_polygon(polygon, label="Polygon", normalized=True):
     points = [(float(point[0]), float(point[1])) for point in polygon]
     if normalized and any(not 0 <= value <= 1 for point in points for value in point):
         raise ValueError(f"{label} normalized coordinates must be between 0 and 1.")
+    if any(
+        points[index] == points[(index + 1) % len(points)]
+        for index in range(len(points))
+    ):
+        raise ValueError(f"{label} must not contain duplicate consecutive vertices.")
     if len(set(points)) < 3:
         raise ValueError(f"{label} must contain at least three unique vertices.")
     area = abs(cv2.contourArea(np.asarray(points, dtype=np.float32)))
@@ -117,11 +122,26 @@ def points_in_polygon(points, polygon):
 
 
 def normalize_polygon(polygon, frame_width, frame_height):
-    if frame_width < 1 or frame_height < 1:
+    if (
+        type(frame_width) is not int
+        or type(frame_height) is not int
+        or frame_width < 1
+        or frame_height < 1
+    ):
         raise ValueError("Frame dimensions must be positive.")
+    if not isinstance(polygon, (list, tuple)) or len(polygon) < 3:
+        raise ValueError("Polygon must contain at least three vertices.")
+    if not all(_finite_point(point) for point in polygon):
+        raise ValueError("Polygon vertices must be finite x/y pairs.")
+    if any(
+        x < 0 or x >= frame_width or y < 0 or y >= frame_height
+        for x, y in polygon
+    ):
+        raise ValueError("Polygon points must be inside the reference image bounds.")
+    points = validate_polygon(polygon, normalized=False)
     return [
         [float(x) / frame_width, float(y) / frame_height]
-        for x, y in polygon
+        for x, y in points
     ]
 
 
@@ -182,6 +202,8 @@ def check_frame_compatibility(config, frame, aspect_tolerance=0.03):
 def _unique_camera_filename(camera_id):
     if not isinstance(camera_id, str) or not camera_id.strip():
         raise ValueError("Camera identifier must be a non-empty string.")
+    if camera_id != camera_id.strip():
+        raise ValueError("Camera identifier must not have leading or trailing whitespace.")
     camera_id = camera_id.strip()
     slug = re.sub(r"[^A-Za-z0-9._-]+", "-", camera_id).strip("-.")[:48] or "camera"
     suffix = hashlib.sha256(camera_id.encode("utf-8")).hexdigest()[:12]
@@ -205,7 +227,7 @@ def find_camera_config_path(config_dir, camera_id):
         try:
             with path.open("r", encoding="utf-8") as config_file:
                 config = json.load(config_file)
-        except (OSError, json.JSONDecodeError) as error:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
             raise ValueError(
                 f"Could not read camera configuration file '{path}': {error}"
             ) from error
@@ -223,8 +245,13 @@ def load_camera_config(config_dir, camera_id):
     path = find_camera_config_path(config_dir, camera_id)
     if path is None:
         return None
-    with path.open("r", encoding="utf-8") as config_file:
-        config = json.load(config_file)
+    try:
+        with path.open("r", encoding="utf-8") as config_file:
+            config = json.load(config_file)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError(
+            f"Could not load camera configuration file '{path}': {error}"
+        ) from error
     validate_config(config, expected_camera_id=camera_id)
     return config
 
@@ -232,9 +259,9 @@ def load_camera_config(config_dir, camera_id):
 def save_camera_config(config_dir, config):
     validate_config(config)
     path = camera_config_path(config_dir, config["camera_id"])
-    path.parent.mkdir(parents=True, exist_ok=True)
     temporary_path = None
     try:
+        path.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(
             "w",
             encoding="utf-8",
@@ -247,6 +274,10 @@ def save_camera_config(config_dir, config):
             json.dump(config, config_file, indent=2)
             config_file.write("\n")
         temporary_path.replace(path)
+    except OSError as error:
+        raise OSError(
+            f"Could not save camera configuration to '{path}': {error}"
+        ) from error
     finally:
         if temporary_path is not None and temporary_path.exists():
             temporary_path.unlink()
@@ -301,6 +332,8 @@ def validate_config(config, expected_camera_id=None):
     camera_id = config.get("camera_id")
     if not isinstance(camera_id, str) or not camera_id.strip():
         raise ValueError("Configuration camera_id must be a non-empty string.")
+    if camera_id != camera_id.strip():
+        raise ValueError("Configuration camera_id must not have leading or trailing whitespace.")
     if expected_camera_id is not None and camera_id != expected_camera_id:
         raise ValueError("Camera configuration identifier does not match the selected camera.")
     reference = config.get("reference_frame")
@@ -328,6 +361,7 @@ def validate_config(config, expected_camera_id=None):
     if not isinstance(zones, list):
         raise ValueError("Configuration zones must be a list.")
     names = set()
+    zone_ids = set()
     for index, zone in enumerate(zones):
         label = f"Zone {index + 1}"
         if not isinstance(zone, dict):
@@ -336,6 +370,17 @@ def validate_config(config, expected_camera_id=None):
         if not isinstance(name, str) or not name.strip() or name in names:
             raise ValueError(f"{label} must have a unique, non-empty name.")
         names.add(name)
+        if "zone_id" in zone:
+            zone_id = zone["zone_id"]
+            if (
+                not isinstance(zone_id, str)
+                or not zone_id.strip()
+                or zone_id != zone_id.strip()
+            ):
+                raise ValueError(f"{label} zone_id must be a non-empty identifier.")
+            if zone_id in zone_ids:
+                raise ValueError(f"{label} zone_id '{zone_id}' is duplicated.")
+            zone_ids.add(zone_id)
         validate_polygon(zone.get("polygon"), f"{label} polygon")
         capacity = zone.get("capacity")
         if isinstance(capacity, bool) or not isinstance(capacity, int) or capacity < 1:
@@ -372,7 +417,14 @@ def validate_config(config, expected_camera_id=None):
 
 
 def create_config(camera_id, frame, zones=None, exclusion_regions=None):
-    if not isinstance(frame, np.ndarray) or frame.size == 0 or frame.ndim < 2:
+    if (
+        not isinstance(frame, np.ndarray)
+        or frame.size == 0
+        or frame.ndim not in {2, 3}
+        or frame.shape[0] < 1
+        or frame.shape[1] < 1
+        or (frame.ndim == 3 and frame.shape[2] not in {1, 3})
+    ):
         raise ValueError("A non-empty reference frame is required.")
     height, width = frame.shape[:2]
     config = {

@@ -46,14 +46,15 @@ Camera zone polygons remain in the existing per-camera JSON format under
 `configs/cameras` (or the configured `zone_config_dir`). Use
 `annotate_zones.py` with the same `camera_id` values to create or update them.
 The version 1 format stores `camera_id` at the document root and zone
-`name`/normalized `polygon` values in the `zones` list. Capacity, category,
+`name`/normalized `polygon` values in the `zones` list. Newly drawn zones also
+store a unique `zone_id`; this field is optional when loading older version 1
+files, so existing camera configs remain compatible. Capacity, category,
 thresholds, exclusion regions, frame signature, and optional calibration stay
-camera-specific. A zone's exact, case-sensitive `name` is its logical key
-across camera files; there is no separate zone ID in the existing format.
+camera-specific. A zone's exact, case-sensitive `name` remains its logical key
+across camera files; `zone_id` identifies a zone within its camera config.
 Thus, cameras can use different polygons for one matching zone name. Selecting
 that logical zone opens each camera's independent RTSP reader and counts only
-its own frames against its own polygon. The menu's `Zone N` is an ordinal, not
-a persisted zone identifier.
+its own frames against its own polygon.
 
 The launcher prints each configured camera's exact zone JSON path and saved
 zone names. If files are missing, it does not create empty configurations;
