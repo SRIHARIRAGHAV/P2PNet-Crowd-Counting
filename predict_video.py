@@ -1,3 +1,8 @@
+"""Run P2PNet recorded-video and RTSP inference workflows.
+
+Exports reusable model-loading, frame-inference, and multi-camera monitoring APIs.
+"""
+
 import argparse
 import csv
 import ctypes
@@ -89,6 +94,7 @@ def parse_args(argv=None):
         help="Environment variable used for the RTSP URL if --source is omitted.",
     )
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--csv-output", type=Path)
     parser.add_argument(
         "--checkpoint",
         "--weight",
@@ -99,7 +105,6 @@ def parse_args(argv=None):
     )
     parser.add_argument(
         "--device",
-        choices=("auto", "cpu", "cuda", "cuda:0"),
         default="auto",
         help="Inference device (default: CUDA when available, otherwise CPU).",
     )
@@ -154,6 +159,8 @@ def parse_args(argv=None):
     parser.add_argument("--duration", type=float, default=0.0)
     parser.add_argument("--record", action="store_true")
     parser.add_argument("--no-display", action="store_true")
+    parser.add_argument("--no-save-video", action="store_true")
+    parser.add_argument("--no-save-csv", action="store_true")
     parser.add_argument(
         "--display-width",
         type=int,
@@ -201,6 +208,8 @@ def parse_args(argv=None):
         "channels_last",
         "hide_zone_overlay",
         "interactive_zones",
+        "no_save_video",
+        "no_save_csv",
     }
     defaults = {}
     for key, value in config_values.items():
@@ -1074,7 +1083,7 @@ def draw_live_overlay(
     draw_head_points(frame, points, marker_radius)
 
 
-def load_model(checkpoint_path, device):
+def load_model(checkpoint_path, device, output_fn=print):
     model_args = SimpleNamespace(backbone="vgg16_bn", row=2, line=2)
     model = build_model(model_args, training=False)
     try:
@@ -1116,7 +1125,7 @@ def load_model(checkpoint_path, device):
         ) from error
     model.to(device)
     model.eval()
-    print(f"Checkpoint loading status: loaded successfully with strict=True")
+    output_fn("Checkpoint loading status: loaded successfully with strict=True")
     return model
 
 
@@ -1209,6 +1218,8 @@ def run_rtsp(args, model, source, capture_factory=None):
 
     if output_path is not None:
         output_path.parent.mkdir(parents=True, exist_ok=True)
+        if save_csv:
+            csv_path.parent.mkdir(parents=True, exist_ok=True)
     tag = f"{os.getpid()}.{time.time_ns()}.partial"
     temporary_csv = _temporary_path(csv_path, tag)
     temporary_summary = _temporary_path(summary_path, tag)
@@ -2649,12 +2660,16 @@ def run_interactive_cameras(
         )
     if not cameras:
         raise ValueError("At least one enabled camera is required.")
-    args.show_video = select_monitoring_mode(
-        input_func=input_func,
-        output_fn=output_fn,
-        terminal_only=args.terminal_only,
-        live_video=args.live_video,
-    )
+    fixed_show_video = getattr(args, "fixed_show_video", None)
+    if fixed_show_video is None:
+        args.show_video = select_monitoring_mode(
+            input_func=input_func,
+            output_fn=output_fn,
+            terminal_only=args.terminal_only,
+            live_video=args.live_video,
+        )
+    else:
+        args.show_video = fixed_show_video
     if args.show_video is None:
         output_fn("Application terminated.")
         return
@@ -2681,6 +2696,18 @@ def run_interactive_cameras(
             )
     elif not monitoring_zones:
         raise ValueError("At least one monitoring zone must be configured.")
+    selected_zone = getattr(args, "selected_zone", None)
+    if selected_zone is not None and monitoring_zones is not None:
+        selected_zone = next(
+            (
+                zone
+                for zone in monitoring_zones
+                if selected_zone in (zone["id"], zone["name"])
+            ),
+            None,
+        )
+        if selected_zone is None:
+            raise ValueError("The configured monitoring zone is not available.")
 
     os.environ.setdefault(
         "OPENCV_FFMPEG_CAPTURE_OPTIONS",
@@ -2719,7 +2746,7 @@ def run_interactive_cameras(
     try:
         if monitoring_zones is not None:
             while True:
-                zone = select_monitoring_zone(
+                zone = selected_zone or select_monitoring_zone(
                     monitoring_zones,
                     cameras,
                     input_func=input_func,
@@ -2748,6 +2775,8 @@ def run_interactive_cameras(
                     output_fn=output_fn,
                 )
                 if should_exit:
+                    break
+                if selected_zone is not None:
                     break
         else:
             while True:
@@ -2892,8 +2921,8 @@ def run_interactive_rtsp(
         output_fn("Application terminated.")
 
 
-def main():
-    args = parse_args()
+def main(argv=None):
+    args = parse_args(argv)
     if not 0.0 <= args.threshold <= 1.0:
         raise ValueError("--threshold must be between 0 and 1.")
     if not 1 <= args.marker_radius <= 10:
@@ -3009,17 +3038,31 @@ def main():
         args.output = Path("outputs/park_video/park_crowd_count_output.mp4")
     if args.output.suffix.lower() != ".mp4":
         raise ValueError("--output must use the .mp4 extension.")
+    if not args.no_display:
+        validate_display_environment()
 
     input_path = args.input.resolve()
     load_zone_config_for_source(args, input_path)
     output_path = args.output.resolve()
-    csv_path = output_path.parent / "park_frame_counts.csv"
+    csv_path = (
+        args.csv_output.resolve()
+        if args.csv_output is not None
+        else output_path.parent / "park_frame_counts.csv"
+    )
     summary_path = output_path.parent / "park_video_summary.json"
+    save_video = not args.no_save_video
+    save_csv = not args.no_save_csv
     if not input_path.is_file():
         raise FileNotFoundError(f"Input video does not exist: {input_path}")
-    if input_path == output_path:
-        raise ValueError("The output video path must differ from the input path.")
-    final_paths = (output_path, csv_path, summary_path)
+    final_paths = [summary_path]
+    if save_video:
+        final_paths.append(output_path)
+    if save_csv:
+        final_paths.append(csv_path)
+    if input_path in final_paths:
+        raise ValueError("Output paths must differ from the input video path.")
+    if len(set(final_paths)) != len(final_paths):
+        raise ValueError("Video, CSV, and summary output paths must be different.")
     existing = [path for path in final_paths if path.exists()]
     if existing and not args.overwrite:
         raise FileExistsError(
@@ -3074,19 +3117,21 @@ def main():
             f"Input video reports invalid dimensions ({width}x{height})."
         )
 
-    writer = cv2.VideoWriter(
-        str(temporary_video),
-        cv2.VideoWriter_fourcc(*"mp4v"),
-        source_fps,
-        (width, height),
-    )
-    if not writer.isOpened():
-        capture.release()
-        writer.release()
-        raise RuntimeError(
-            f"OpenCV could not create MP4 output '{output_path}'. "
-            "Try a different output directory or codec-capable OpenCV build."
+    writer = None
+    if save_video:
+        writer = cv2.VideoWriter(
+            str(temporary_video),
+            cv2.VideoWriter_fourcc(*"mp4v"),
+            source_fps,
+            (width, height),
         )
+        if not writer.isOpened():
+            capture.release()
+            writer.release()
+            raise RuntimeError(
+                f"OpenCV could not create MP4 output '{output_path}'. "
+                "Try a different output directory or codec-capable OpenCV build."
+            )
 
     count_stats = RunningStats()
     inference_stats = RunningStats()
@@ -3104,6 +3149,20 @@ def main():
     processed_frames = 0
     decoded_frames = 0
     video_started = time.perf_counter()
+    next_report = video_started + args.report_interval
+    display_window_created = False
+    stopped_by_user = False
+
+    def show_frame(frame):
+        nonlocal display_window_created
+        if args.no_display:
+            return False
+        if not display_window_created:
+            cv2.namedWindow(LIVE_WINDOW_NAME, cv2.WINDOW_NORMAL)
+            display_window_created = True
+        cv2.imshow(LIVE_WINDOW_NAME, frame)
+        return (cv2.waitKey(1) & 0xFF) == ord("q")
+
     zone_config = getattr(args, "zone_config", None)
     zone_assigner = ZoneAssigner(zone_config) if zone_config is not None else None
     zone_aggregator = (
@@ -3134,7 +3193,12 @@ def main():
 
     completed = False
     try:
-        with temporary_csv.open("w", newline="", encoding="utf-8") as csv_file:
+        csv_stream = (
+            temporary_csv.open("w", newline="", encoding="utf-8")
+            if save_csv
+            else open(os.devnull, "w", newline="", encoding="utf-8")
+        )
+        with csv_stream as csv_file:
             csv_writer = csv.DictWriter(
                 csv_file,
                 fieldnames=[
@@ -3201,7 +3265,11 @@ def main():
                                     DEFAULT_WINDOW_SECONDS,
                                 ),
                             )
-                        writer.write(frame)
+                        if writer is not None:
+                            writer.write(frame)
+                        if show_frame(frame):
+                            stopped_by_user = True
+                            break
                         continue
 
                     timestamp = timestamp_for_frame(frame_index, source_fps)
@@ -3256,7 +3324,8 @@ def main():
                                 DEFAULT_WINDOW_SECONDS,
                             ),
                         )
-                    writer.write(frame)
+                    if writer is not None:
+                        writer.write(frame)
 
                     processing_ms = (time.perf_counter() - frame_started) * 1000.0
                     count_stats.add(count)
@@ -3317,7 +3386,8 @@ def main():
                         ),
                         "occupancy_window_published": zone_published_this_frame,
                     })
-                    if frame_number == 1 or frame_number % 30 == 0:
+                    now = time.perf_counter()
+                    if frame_number == 1 or now >= next_report:
                         print(
                             f"Frame {frame_number}: {count} people, "
                             f"inference {rolling_metrics['inference_ms']:.1f} ms "
@@ -3328,8 +3398,14 @@ def main():
                             f"CPU {latest_resources['cpu_percent']:.0f}%, "
                             f"RAM {latest_resources['memory_mb']:.0f} MiB"
                         )
+                        while next_report <= now:
+                            next_report += args.report_interval
+                    if show_frame(frame):
+                        stopped_by_user = True
+                        break
 
-        writer.release()
+        if writer is not None:
+            writer.release()
         capture.release()
         if processed_frames == 0:
             raise RuntimeError(f"No video frames could be decoded from '{input_path}'.")
@@ -3342,6 +3418,7 @@ def main():
             not args.max_frames
             and source_frames > 0
             and decoded_frames != source_frames
+            and not stopped_by_user
         ):
             raise RuntimeError(
                 f"Decoded {decoded_frames} frames, but the video reports "
@@ -3357,8 +3434,8 @@ def main():
             "input_video": str(input_path),
             "checkpoint": str(checkpoint_path),
             **device_summary(device),
-            "output_video": str(output_path),
-            "csv_results": str(csv_path),
+            "output_video": str(output_path) if save_video else None,
+            "csv_results": str(csv_path) if save_csv else None,
             "total_processed_frames": processed_frames,
             "total_decoded_frames": decoded_frames,
             "source_frame_count": source_frames if source_frames > 0 else None,
@@ -3448,17 +3525,24 @@ def main():
         with temporary_summary.open("w", encoding="utf-8") as summary_file:
             json.dump(summary, summary_file, indent=2)
 
-        temporary_video.replace(output_path)
-        temporary_csv.replace(csv_path)
+        if save_video:
+            temporary_video.replace(output_path)
+        if save_csv:
+            temporary_csv.replace(csv_path)
         temporary_summary.replace(summary_path)
         completed = True
         print(json.dumps(summary, indent=2))
-        print(f"Annotated video: {output_path}")
-        print(f"Frame counts CSV: {csv_path}")
+        if save_video:
+            print(f"Annotated video: {output_path}")
+        if save_csv:
+            print(f"Frame counts CSV: {csv_path}")
         print(f"Summary: {summary_path}")
     finally:
         capture.release()
-        writer.release()
+        if writer is not None:
+            writer.release()
+        if display_window_created:
+            cv2.destroyAllWindows()
         if not completed:
             for path in (temporary_video, temporary_csv, temporary_summary):
                 if path.exists():

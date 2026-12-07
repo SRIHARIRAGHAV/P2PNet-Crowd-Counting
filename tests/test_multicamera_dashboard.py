@@ -1,3 +1,5 @@
+"""Tests for multi-camera zone counts, reconnection state, and dashboard layout."""
+
 import sys
 import unittest
 from pathlib import Path

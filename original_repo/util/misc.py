@@ -1,8 +1,8 @@
 # Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
 """
-Misc functions, including distributed helpers.
-
+Distributed training and tensor utilities for the vendored P2PNet engine.
 Mostly copy-paste from torchvision references.
+This module preserves upstream helpers for training and evaluation.
 """
 import os
 import subprocess

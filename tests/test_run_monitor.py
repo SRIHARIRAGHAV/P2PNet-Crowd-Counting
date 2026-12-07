@@ -1,3 +1,5 @@
+"""Tests for monitoring configuration, RTSP readers, and zone occupancy."""
+
 import datetime
 import os
 import sys

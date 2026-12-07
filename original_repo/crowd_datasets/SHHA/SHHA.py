@@ -1,3 +1,8 @@
+"""Implement the ShanghaiTech crowd dataset consumed by P2PNet training.
+
+The dataset exposes image samples and point-count annotations to the engine.
+"""
+
 import os
 import random
 import torch

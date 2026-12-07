@@ -1,3 +1,6 @@
+# Dependencies declared by the vendored upstream P2PNet implementation.
+# Root-level setup files provide the maintained project environment.
+
 torch
 torchvision
 tensorboardX

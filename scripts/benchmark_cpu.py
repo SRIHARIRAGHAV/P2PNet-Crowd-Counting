@@ -1,3 +1,8 @@
+"""Benchmark P2PNet CPU inference throughput and runtime settings.
+
+The script compares existing model execution paths without changing weights.
+"""
+
 import argparse
 import csv
 import importlib.util

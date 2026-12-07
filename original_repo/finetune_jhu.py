@@ -1,3 +1,8 @@
+"""Fine-tune the vendored P2PNet architecture on JHU-CROWD++ annotations.
+
+This standalone training entry point is not used by dashboard inference.
+"""
+
 import argparse
 import csv
 import json

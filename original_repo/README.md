@@ -1,3 +1,6 @@
+This directory retains the upstream P2PNet implementation used by the root
+project's model loader, training scripts, and checkpoint compatibility.
+
 # P2PNet (ICCV2021 Oral Presentation)
 
 This repository contains codes for the official implementation in PyTorch of **P2PNet** as described in [Rethinking Counting and Localization in Crowds: A Purely Point-Based Framework](https://arxiv.org/abs/2107.12746).

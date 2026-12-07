@@ -1,4 +1,6 @@
-﻿import csv
+﻿# Prepare and validate the local JHU-CROWD++ annotation manifest for fine-tuning.
+# This utility writes project-side dataset metadata without changing model code.
+import csv
 from pathlib import Path
 
 MODEL_ROOT = Path(__file__).resolve().parent

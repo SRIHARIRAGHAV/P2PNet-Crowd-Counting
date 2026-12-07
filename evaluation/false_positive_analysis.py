@@ -1,3 +1,8 @@
+"""Compare fine-tuned and pretrained predictions for false-positive analysis.
+
+The module reuses the P2PNet model to generate diagnostic counts and reports.
+"""
+
 import argparse
 import csv
 import json

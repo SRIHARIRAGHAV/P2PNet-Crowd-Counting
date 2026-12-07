@@ -2,6 +2,11 @@
 """
 Mostly copy-paste from torchvision references.
 """
+"""Provide VGG model components used as P2PNet feature backbones.
+
+This vendored module preserves the upstream backbone initialization behavior.
+"""
+
 import torch
 import torch.nn as nn
 

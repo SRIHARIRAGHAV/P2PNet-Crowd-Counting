@@ -1,6 +1,9 @@
+"""Tests for RTSP capture, recording, display, and resource lifecycle behavior."""
+
 import csv
 import json
 import os
+
 import sys
 import tempfile
 import time

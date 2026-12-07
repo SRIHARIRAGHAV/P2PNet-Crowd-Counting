@@ -1,3 +1,8 @@
+"""Interactive editor for camera-specific polygon annotations used by inference.
+
+It saves and validates the project's existing per-camera zone JSON format.
+"""
+
 import argparse
 import copy
 import json

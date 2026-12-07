@@ -1,3 +1,5 @@
+"""Regression tests for camera-specific polygon editing and persistence."""
+
 import sys
 import tempfile
 import unittest

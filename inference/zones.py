@@ -1,3 +1,8 @@
+"""Validate camera polygon files and assign predictions to configured zones.
+
+This module owns the existing per-camera annotation and occupancy semantics.
+"""
+
 import hashlib
 import json
 import math

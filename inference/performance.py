@@ -1,3 +1,8 @@
+"""Collect lightweight timing and process-resource metrics for inference.
+
+Reusable statistics helpers are shared by video and live monitoring workflows.
+"""
+
 import ctypes
 import os
 import sys
