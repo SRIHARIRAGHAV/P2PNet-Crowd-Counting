@@ -35,6 +35,13 @@ def valid_config(checkpoint):
             "live_video": True,
         },
         "inference": {"threshold": 0.5, "frame_skip": 1},
+        "monitoring_zones": [
+            {
+                "id": "Zone 1",
+                "name": "Main Building",
+                "camera_ids": ["Camera 1", "Camera 2"],
+            }
+        ],
         "cameras": [
             {
                 "camera_id": "Camera 1",
@@ -105,6 +112,8 @@ class RunMonitorTests(unittest.TestCase):
         self.environment = {
             "CAMERA_1_RTSP_URL": "rtsp://operator:secret@camera-1.local/live",
             "CAMERA_2_RTSP_URL": "rtsp://operator:secret@camera-2.local/live",
+            "CAMERA_3_RTSP_URL": "rtsp://operator:secret@camera-3.local/live",
+            "CAMERA_4_RTSP_URL": "rtsp://operator:secret@camera-4.local/live",
         }
 
     def tearDown(self):
@@ -278,19 +287,50 @@ class RunMonitorTests(unittest.TestCase):
         self.assertTrue(any("Main Entrance' (Camera 1)" in line for line in output))
         self.assertTrue(any("Configured zones: Entry" in line for line in output))
 
-    def test_missing_zone_configuration_is_actionable_and_not_created(self):
+    def test_missing_zone_configuration_warns_without_blocking_camera_loading(self):
         zone_directory = self.root / "missing-zones"
         camera = {"camera_id": "Lobby west", "name": "West lobby"}
+        output = []
 
-        with self.assertRaises(FileNotFoundError) as error:
-            run_monitor.load_camera_zone_configs([camera], zone_directory)
-
-        self.assertIn(
-            str(camera_config_path(zone_directory, "Lobby west").resolve()),
-            str(error.exception),
+        loaded = run_monitor.load_camera_zone_configs(
+            [camera],
+            zone_directory,
+            output_fn=output.append,
         )
-        self.assertIn("annotate_zones.py", str(error.exception))
+
+        self.assertEqual(len(loaded), 1)
+        self.assertIsNone(loaded[0]["zone_config"])
+        self.assertTrue(any("annotate_zones.py" in line for line in output))
         self.assertFalse(zone_directory.exists())
+
+    def test_monitoring_zone_members_must_reference_unique_known_cameras(self):
+        config_data = valid_config(self.checkpoint)
+        config_data["monitoring_zones"][0]["camera_ids"] = [
+            "Camera 1",
+            "Unknown Camera",
+        ]
+        path = self.write_config(config_data)
+        with self.assertRaisesRegex(ValueError, "references unknown camera"):
+            run_monitor.load_monitoring_config(path, self.environment)
+
+        config_data["monitoring_zones"][0]["camera_ids"] = [
+            "Camera 1",
+            "Camera 1",
+        ]
+        path = self.write_config(config_data)
+        with self.assertRaisesRegex(ValueError, "repeats camera"):
+            run_monitor.load_monitoring_config(path, self.environment)
+
+    def test_monitoring_zone_ids_must_be_unique(self):
+        config_data = valid_config(self.checkpoint)
+        config_data["monitoring_zones"].append({
+            "id": "Zone 1",
+            "name": "Another Building",
+            "camera_ids": ["Camera 2"],
+        })
+        path = self.write_config(config_data)
+        with self.assertRaisesRegex(ValueError, "identifier.*duplicated"):
+            run_monitor.load_monitoring_config(path, self.environment)
 
     def test_mode_menu_supports_configured_terminal_and_live_video_options(self):
         output = []
@@ -418,30 +458,20 @@ class RunMonitorTests(unittest.TestCase):
                             ),
                         )
 
-                records = [line for line in output if line.startswith("2026-")]
-                self.assertGreaterEqual(len(records), 3)
+                records = [line for line in output if line.startswith("Camera ")]
                 camera_rows = {
                     camera_id: [
-                        line for line in records if f"({camera_id})" in line
+                        line
+                        for line in records
+                        if line.startswith(camera_id + " |")
                     ][-1]
                     for camera_id in ("Camera 1", "Camera 2", "Camera 3")
                 }
                 self.assertIn("Display Camera 1", camera_rows["Camera 1"])
-                self.assertIn("  2 ", camera_rows["Camera 1"])
-                self.assertIn("  7 ", camera_rows["Camera 2"])
-                self.assertIn("  9 ", camera_rows["Camera 3"])
-                self.assertEqual(
-                    camera_rows["Camera 1"].split()[-3:],
-                    ["2", "1", "DISCONNECTED"],
-                )
-                self.assertEqual(
-                    camera_rows["Camera 2"].split()[-3:],
-                    ["7", "0", "DISCONNECTED"],
-                )
-                self.assertEqual(
-                    camera_rows["Camera 3"].split()[-3:],
-                    ["9", "1", "DISCONNECTED"],
-                )
+                self.assertIn("Count: 1 | Disconnected", camera_rows["Camera 1"])
+                self.assertIn("Count: 0 | Disconnected", camera_rows["Camera 2"])
+                self.assertIn("Count: 1 | Disconnected", camera_rows["Camera 3"])
+                self.assertIn("TOTAL ZONE OCCUPANCY: 2 PEOPLE", output)
 
     def test_disconnected_camera_does_not_stop_healthy_camera_inference(self):
         frame = np.zeros((100, 100, 3), dtype=np.uint8)
@@ -599,11 +629,6 @@ class RunMonitorTests(unittest.TestCase):
 
         clock = StepClock()
 
-        def wall_clock():
-            return datetime.datetime(2026, 12, 4) + datetime.timedelta(
-                seconds=clock.value - 2.5
-            )
-
         camera = {
             "camera_id": "Camera 1",
             "name": "Entrance",
@@ -619,12 +644,25 @@ class RunMonitorTests(unittest.TestCase):
             max_long_edge=128,
         )
         output = []
+        report_times = []
+        emit_rows = predict_video._emit_monitor_table_rows
+
+        def capture_report_times(output_fn, rows, previous_row_count):
+            report_times.append(clock.value)
+            emit_rows(output_fn, rows, previous_row_count)
 
         with mock.patch.object(
             predict_video,
             "prepare_and_infer",
             return_value=(np.asarray([[25.0, 50.0]]), 0, 0, 0),
-        ), mock.patch.object(predict_video, "warn_if_camera_frame_changed"):
+        ), mock.patch.object(
+            predict_video,
+            "warn_if_camera_frame_changed",
+        ), mock.patch.object(
+            predict_video,
+            "_emit_monitor_table_rows",
+            side_effect=capture_report_times,
+        ):
             predict_video.monitor_cameras_for_zone(
                 args,
                 object(),
@@ -632,22 +670,15 @@ class RunMonitorTests(unittest.TestCase):
                 "Entry",
                 output_fn=output.append,
                 clock=clock,
-                wall_clock=wall_clock,
             )
 
-        records = [line for line in output if line.startswith("2026-")]
-        timestamps = [
-            datetime.datetime.strptime(line[:19], "%Y-%m-%d %H:%M:%S")
-            for line in records
-        ]
-        self.assertGreaterEqual(len(timestamps), 2)
+        self.assertGreaterEqual(len(report_times), 2)
         self.assertTrue(
             all(
-                (second - first).total_seconds() == 5
-                for first, second in zip(timestamps, timestamps[1:])
+                second - first == 5
+                for first, second in zip(report_times, report_times[1:])
             )
         )
-        self.assertIn("Next update in 5 seconds...", output)
 
     def test_ctrl_c_returns_to_zone_selection_and_switches_zone_without_reopening_reader(self):
         frame = np.zeros((100, 100, 3), dtype=np.uint8)

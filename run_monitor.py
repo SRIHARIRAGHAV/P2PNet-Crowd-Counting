@@ -109,7 +109,11 @@ def load_monitoring_config(
     if not isinstance(config, dict):
         raise ValueError("Monitoring configuration must contain a YAML mapping.")
 
-    _require_mapping(config, "root", {"model", "monitoring", "inference", "cameras"})
+    _require_mapping(
+        config,
+        "root",
+        {"model", "monitoring", "inference", "cameras", "monitoring_zones"},
+    )
     model = config["model"]
     _require_mapping(model, "model", {"checkpoint", "device"})
     monitoring = config["monitoring"]
@@ -212,7 +216,11 @@ def load_monitoring_config(
         )
         camera_id = camera["camera_id"]
         name = camera["name"]
-        if not isinstance(camera_id, str) or not camera_id.strip():
+        if (
+            not isinstance(camera_id, str)
+            or not camera_id.strip()
+            or camera_id != camera_id.strip()
+        ):
             raise ValueError(f"cameras[{index}].camera_id must be a non-empty string.")
         if camera_id in camera_ids:
             raise ValueError(f"Camera identifier '{camera_id}' is duplicated.")
@@ -247,6 +255,66 @@ def load_monitoring_config(
     if not resolved_cameras:
         raise ValueError("At least one camera must be enabled.")
 
+    monitoring_zones = config["monitoring_zones"]
+    if not isinstance(monitoring_zones, list) or not monitoring_zones:
+        raise ValueError("monitoring_zones must be a non-empty list.")
+    resolved_monitoring_zones = []
+    zone_ids = set()
+    zone_names = set()
+    for index, zone in enumerate(monitoring_zones, start=1):
+        _require_mapping(
+            zone,
+            f"monitoring_zones[{index}]",
+            {"id", "name", "camera_ids"},
+        )
+        zone_id = zone["id"]
+        zone_name = zone["name"]
+        if (
+            not isinstance(zone_id, str)
+            or not zone_id.strip()
+            or zone_id != zone_id.strip()
+        ):
+            raise ValueError(
+                f"monitoring_zones[{index}].id must be a non-empty identifier."
+            )
+        if zone_id in zone_ids:
+            raise ValueError(f"Monitoring zone identifier '{zone_id}' is duplicated.")
+        if not isinstance(zone_name, str) or not zone_name.strip():
+            raise ValueError(
+                f"Monitoring zone '{zone_id}' name must be a non-empty string."
+            )
+        if zone_name in zone_names:
+            raise ValueError(f"Monitoring zone name '{zone_name}' is duplicated.")
+        zone_ids.add(zone_id)
+        zone_names.add(zone_name)
+
+        zone_camera_ids = zone["camera_ids"]
+        if not isinstance(zone_camera_ids, list) or not zone_camera_ids:
+            raise ValueError(
+                f"Monitoring zone '{zone_id}' camera_ids must be a non-empty list."
+            )
+        seen_zone_camera_ids = set()
+        for camera_id in zone_camera_ids:
+            if not isinstance(camera_id, str) or not camera_id.strip():
+                raise ValueError(
+                    f"Monitoring zone '{zone_id}' has an invalid camera identifier."
+                )
+            if camera_id in seen_zone_camera_ids:
+                raise ValueError(
+                    f"Monitoring zone '{zone_id}' repeats camera '{camera_id}'."
+                )
+            if camera_id not in camera_ids:
+                raise ValueError(
+                    f"Monitoring zone '{zone_id}' references unknown camera "
+                    f"'{camera_id}'."
+                )
+            seen_zone_camera_ids.add(camera_id)
+        resolved_monitoring_zones.append({
+            "id": zone_id,
+            "name": zone_name,
+            "camera_ids": list(zone_camera_ids),
+        })
+
     return {
         "model": {"checkpoint": checkpoint_path, "device": device},
         "monitoring": {
@@ -261,21 +329,31 @@ def load_monitoring_config(
             "frame_skip": frame_skip,
         },
         "cameras": resolved_cameras,
+        "monitoring_zones": resolved_monitoring_zones,
     }
 
 
 def load_camera_zone_configs(cameras, zone_config_dir, output_fn=print):
     loaded_cameras = []
     for camera in cameras:
-        config_path = find_camera_config_path(
-            zone_config_dir,
-            camera["camera_id"],
-        ) or camera_config_path(zone_config_dir, camera["camera_id"])
+        try:
+            config_path = find_camera_config_path(
+                zone_config_dir,
+                camera["camera_id"],
+            ) or camera_config_path(zone_config_dir, camera["camera_id"])
+            zone_config = load_camera_config(zone_config_dir, camera["camera_id"])
+        except ValueError as error:
+            output_fn(
+                f"  Could not load polygon configuration for camera "
+                f"'{camera['camera_id']}': {error}"
+            )
+            camera = {**camera, "zone_config": None}
+            loaded_cameras.append(camera)
+            continue
         output_fn(
             f"Camera '{camera['name']}' ({camera['camera_id']}) zone file: "
             f"{config_path.resolve()}"
         )
-        zone_config = load_camera_config(zone_config_dir, camera["camera_id"])
         camera = {**camera, "zone_config": zone_config}
         loaded_cameras.append(camera)
         if zone_config is None:
@@ -295,25 +373,6 @@ def load_camera_zone_configs(cameras, zone_config_dir, output_fn=print):
                 + ", ".join(zone["name"] for zone in zone_config["zones"])
             )
 
-    if not any(
-        camera["zone_config"] and camera["zone_config"]["zones"]
-        for camera in loaded_cameras
-    ):
-        expected_paths = "\n".join(
-            f"  {camera_config_path(zone_config_dir, camera['camera_id']).resolve()}"
-            for camera in loaded_cameras
-        )
-        camera_ids = ", ".join(
-            f"'{camera['camera_id']}'" for camera in loaded_cameras
-        )
-        raise FileNotFoundError(
-            "No saved zone configuration with polygons was found for the "
-            f"configured cameras ({camera_ids}). Expected file(s):\n"
-            f"{expected_paths}\n"
-            "Create each camera's zones from a local snapshot or video with "
-            "`python annotate_zones.py --camera-id <CAMERA_ID> --source "
-            "<LOCAL_IMAGE_OR_VIDEO>`."
-        )
     return loaded_cameras
 
 
@@ -371,7 +430,12 @@ def main(argv=None):
         show_video=False,
     )
     try:
-        predict_video.run_interactive_cameras(monitor_args, model, cameras)
+        predict_video.run_interactive_cameras(
+            monitor_args,
+            model,
+            cameras,
+            monitoring_zones=config["monitoring_zones"],
+        )
     finally:
         del model
         if config["model"]["device"].type == "cuda":

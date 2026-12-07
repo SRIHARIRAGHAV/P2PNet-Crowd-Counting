@@ -13,6 +13,20 @@ inference:
   threshold: 0.5
   frame_skip: 1
 
+monitoring_zones:
+  - id: "Zone 1"
+    name: "Main Building"
+    camera_ids:
+      - "Camera 1"
+      - "Camera 2"
+  - id: "Zone 2"
+    name: "Reception and Corridors"
+    camera_ids:
+      - "Camera 1"
+      - "Camera 2"
+      - "Camera 3"
+      - "Camera 4"
+
 cameras:
   - camera_id: "Camera 1"
     name: "Main Entrance"
@@ -21,4 +35,12 @@ cameras:
   - camera_id: "Camera 2"
     name: "Reception"
     rtsp_url: "${CAMERA_2_RTSP_URL}"
+    enabled: true
+  - camera_id: "Camera 3"
+    name: "Corridor"
+    rtsp_url: "${CAMERA_3_RTSP_URL}"
+    enabled: true
+  - camera_id: "Camera 4"
+    name: "Exit"
+    rtsp_url: "${CAMERA_4_RTSP_URL}"
     enabled: true
