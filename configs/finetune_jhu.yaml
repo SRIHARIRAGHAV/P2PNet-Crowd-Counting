@@ -1,3 +1,6 @@
+# Configure dataset paths, model options, and optimization for JHU fine-tuning.
+# Consumed by the standalone fine-tuning preparation workflow.
+
 model:
   architecture: P2PNet
   pretrained_checkpoint: original_repo/weights/SHTechA.pth

@@ -1,3 +1,9 @@
+# Select the standalone video/live workflow and its shared P2PNet settings.
+# Camera credentials are referenced through environment variables, not stored here.
+
+mode: live
+output_dir: outputs
+
 model:
   checkpoint: outputs/finetuning_jhu/run02/checkpoints/best_mae.pth
   device: auto
@@ -6,12 +12,23 @@ monitoring:
   report_interval: 5
   interactive_zones: true
   zone_config_dir: configs/cameras
+  selected_zone: "Zone 2"
+  display: true
   terminal_only: true
   live_video: true
 
 inference:
   threshold: 0.5
   frame_skip: 1
+
+video:
+  input: videos/few_persons.mp4
+  camera_id: "Camera 1"
+  output: outputs/video/few_persons_annotated.mp4
+  csv_output: outputs/video/frame_counts.csv
+  display: true
+  save_video: true
+  save_csv: true
 
 monitoring_zones:
   - id: "Zone 1"

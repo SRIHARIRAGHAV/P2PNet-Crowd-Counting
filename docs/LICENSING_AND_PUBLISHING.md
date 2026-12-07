@@ -1,3 +1,6 @@
+This checklist records licensing, attribution, and publication checks for
+distributing the P2PNet project and its derived artifacts.
+
 # Licensing and publishing checklist
 
 ## Licensing

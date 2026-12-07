@@ -1,3 +1,8 @@
+"""Run the upstream P2PNet test-set evaluation and prediction visualizations.
+
+The root project has separate wrappers for its enhanced video workflows.
+"""
+
 import argparse
 import datetime
 import random

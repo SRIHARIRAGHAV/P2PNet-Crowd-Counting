@@ -1,3 +1,8 @@
+"""Train the vendored P2PNet model with the original dataset and engine.
+
+This upstream entry point remains separate from inference and integration.
+"""
+
 import argparse
 import csv
 import datetime

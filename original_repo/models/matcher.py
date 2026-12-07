@@ -1,8 +1,10 @@
-
 # Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
 """
+Match predicted points to ground-truth annotations during model training.
 Mostly copy-paste from DETR (https://github.com/facebookresearch/detr).
+This matcher is retained by the upstream P2PNet implementation.
 """
+
 import torch
 from scipy.optimize import linear_sum_assignment
 from torch import nn

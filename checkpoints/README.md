@@ -1,3 +1,6 @@
+This directory documents the model checkpoints supported by the project.
+Use verified checkpoint files with the existing P2PNet model loader.
+
 # P2PNet checkpoint
 
 Inference requires the official ShanghaiTech Part A checkpoint:

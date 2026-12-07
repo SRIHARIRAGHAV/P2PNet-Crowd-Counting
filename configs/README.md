@@ -1,3 +1,6 @@
+This directory contains central application YAML and standalone inference
+examples used by the P2PNet configuration and launch workflows.
+
 # Configuration examples
 
 `video.example.json` and `rtsp.example.json` are consumed by the root
@@ -10,6 +13,39 @@ credential-bearing `source` values in JSON config files.
 
 Image inference (`inference/run_frames.py`) and the upstream training script
 currently use command-line options rather than these JSON files.
+
+## Single-command video and live operation
+
+`monitoring.yaml` is the central configuration for both recorded-video
+inference and multi-camera live monitoring. Run the application from any
+working directory with:
+
+```bash
+python /path/to/P2PNet-Crowd-Counting/run.py
+```
+
+Set `mode: video` or `mode: live` to select the workflow. Paths are relative
+to the project root unless absolute. The `video` section sets the input,
+camera ID (used to load that camera's polygon file), annotated MP4/CSV output
+paths, display, and save options. `model.checkpoint`, `model.device`,
+`inference.threshold`, `inference.frame_skip`, and `monitoring.report_interval`
+are shared by both modes. The configured output directory and required inputs
+are validated before loading the model.
+
+In live mode, set `monitoring.selected_zone` to an ID or name from
+`monitoring_zones`. That zone's enabled cameras are shown together in a
+dashboard when `monitoring.display` is true. RTSP URLs remain outside the
+YAML: use environment-variable references such as `${CAMERA_1_RTSP_URL}` and
+export those variables in the launching shell. Credentials are not printed.
+
+Each selected camera must have a zone JSON file in
+`monitoring.zone_config_dir`. Create polygon files with `annotate_zones.py`.
+The live workflow reconnects disconnected readers independently; a failure in
+one feed does not stop the other cameras.
+
+`run_monitor.py` remains available for advanced live-monitor debugging and
+accepts `--config`, `--checkpoint`, `--zone`, `--display`, and `--no-display`.
+`predict_video.py` retains its video/RTSP CLI for advanced inference use.
 
 ## YAML multi-camera monitoring
 
@@ -36,7 +72,7 @@ camera can belong to more than one group. Every referenced ID must exist in the
 simultaneously in one responsive dashboard; four cameras use a 2×2 grid.
 Only enabled cameras are connected.
 
-Start it from the project root with:
+Start the live monitor directly (the unified launcher is preferred):
 
 ```bash
 python run_monitor.py

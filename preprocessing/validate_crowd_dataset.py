@@ -1,3 +1,8 @@
+"""Validate crowd dataset structure, annotations, and split manifests.
+
+Reports data issues before training or evaluation without modifying model code.
+"""
+
 import argparse
 import csv
 import math

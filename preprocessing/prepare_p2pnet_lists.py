@@ -1,3 +1,8 @@
+"""Generate train/test image and annotation lists for P2PNet datasets.
+
+The output manifests are consumed by the existing upstream training pipeline.
+"""
+
 import argparse
 import csv
 from pathlib import Path

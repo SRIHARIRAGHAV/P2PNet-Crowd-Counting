@@ -1,3 +1,8 @@
+"""Transform ShanghaiTech images and counts into P2PNet training samples.
+
+The loader supports the original upstream dataset preprocessing convention.
+"""
+
 import torchvision.transforms as standard_transforms
 from .SHHA import SHHA
 

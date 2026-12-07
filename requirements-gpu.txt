@@ -1,4 +1,7 @@
 # Install matching CUDA-enabled torch and torchvision first using the official
 # PyTorch selector. This file intentionally contains no torch packages and will
 # not replace an installed CUDA build.
+# Dependencies for the project's CUDA inference and training setup.
+# Install a compatible CUDA PyTorch build separately before these packages.
+
 -r requirements.txt

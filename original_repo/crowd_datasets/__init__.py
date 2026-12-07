@@ -5,3 +5,7 @@ def build_dataset(args):
         return loading_data
 
     return None
+"""Dataset package used by the vendored P2PNet training implementation.
+
+Dataset-specific loaders live in the child package modules.
+"""

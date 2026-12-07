@@ -1,3 +1,8 @@
+"""Load monitoring YAML and launch the existing multi-camera RTSP monitor.
+
+Advanced options remain available while sharing one configured P2PNet model.
+"""
+
 import argparse
 import math
 import os
@@ -24,11 +29,11 @@ from inference.zones import (
 import predict_video
 
 
-def _require_mapping(value, section, required_keys):
+def _require_mapping(value, section, required_keys, optional_keys=()):
     if not isinstance(value, dict):
         raise ValueError(f"Configuration section '{section}' must be a mapping.")
     missing = set(required_keys) - set(value)
-    unknown = set(value) - set(required_keys)
+    unknown = set(value) - set(required_keys) - set(optional_keys)
     if missing:
         raise ValueError(
             f"Configuration section '{section}' is missing required keys: "
@@ -90,6 +95,8 @@ def load_monitoring_config(
     config_path=DEFAULT_CONFIG,
     environ=None,
     checkpoint_override=None,
+    resolve_camera_urls=True,
+    validate_mode_inputs=True,
 ):
     config_path = Path(config_path)
     if not config_path.is_absolute():
@@ -113,7 +120,11 @@ def load_monitoring_config(
         config,
         "root",
         {"model", "monitoring", "inference", "cameras", "monitoring_zones"},
+        {"mode", "video", "output_dir"},
     )
+    mode = config.get("mode", "live")
+    if not isinstance(mode, str) or mode not in {"video", "live"}:
+        raise ValueError("mode must be either 'video' or 'live'.")
     model = config["model"]
     _require_mapping(model, "model", {"checkpoint", "device"})
     monitoring = config["monitoring"]
@@ -127,6 +138,7 @@ def load_monitoring_config(
             "terminal_only",
             "live_video",
         },
+        {"selected_zone", "display"},
     )
     inference = config["inference"]
     _require_mapping(inference, "inference", {"threshold", "frame_skip"})
@@ -190,6 +202,23 @@ def load_monitoring_config(
     if not zone_config_dir.is_absolute():
         zone_config_dir = MODEL_ROOT / zone_config_dir
 
+    output_dir_value = config.get("output_dir", "outputs")
+    if not isinstance(output_dir_value, str) or not output_dir_value.strip():
+        raise ValueError("output_dir must be a non-empty path string.")
+    output_dir = Path(output_dir_value)
+    if not output_dir.is_absolute():
+        output_dir = MODEL_ROOT / output_dir
+    if output_dir.exists() and not output_dir.is_dir():
+        raise ValueError(f"Output directory is not a directory: {output_dir}")
+    selected_zone = monitoring.get("selected_zone")
+    if selected_zone is not None and (
+        not isinstance(selected_zone, str) or not selected_zone.strip()
+    ):
+        raise ValueError("monitoring.selected_zone must be a non-empty zone ID or name.")
+    display = monitoring.get("display")
+    if display is not None and type(display) is not bool:
+        raise ValueError("monitoring.display must be true or false.")
+
     threshold = inference["threshold"]
     if (
         isinstance(threshold, bool)
@@ -238,7 +267,7 @@ def load_monitoring_config(
                 "${VARIABLE_NAME} placeholder; keep camera URLs and credentials "
                 "out of monitoring.yaml."
             )
-        if camera["enabled"]:
+        if camera["enabled"] and mode == "live" and resolve_camera_urls:
             if not raw_url.strip():
                 raise ValueError(
                     f"Enabled camera '{camera_id}' requires an RTSP URL."
@@ -252,7 +281,14 @@ def load_monitoring_config(
                 "enabled": True,
             })
 
-    if not resolved_cameras:
+        elif mode != "live" or not resolve_camera_urls:
+            resolved_cameras.append({
+                "camera_id": camera_id,
+                "name": name,
+                "enabled": camera["enabled"],
+            })
+
+    if mode == "live" and resolve_camera_urls and not resolved_cameras:
         raise ValueError("At least one camera must be enabled.")
 
     monitoring_zones = config["monitoring_zones"]
@@ -315,7 +351,78 @@ def load_monitoring_config(
             "camera_ids": list(zone_camera_ids),
         })
 
+    if selected_zone is not None:
+        selected = next(
+            (
+                zone
+                for zone in resolved_monitoring_zones
+                if selected_zone in (zone["id"], zone["name"])
+            ),
+            None,
+        )
+        if selected is None:
+            raise ValueError(
+                f"Monitoring zone '{selected_zone}' is not configured."
+            )
+        selected_zone = selected["id"]
+
+    video_config = None
+    if mode == "video" and validate_mode_inputs:
+        video = config.get("video")
+        _require_mapping(
+            video,
+            "video",
+            {
+                "input",
+                "camera_id",
+                "output",
+                "csv_output",
+                "display",
+                "save_video",
+                "save_csv",
+            },
+        )
+        input_value = video["input"]
+        if not isinstance(input_value, str) or not input_value.strip():
+            raise ValueError("video.input must be a non-empty video path.")
+        input_path = Path(input_value)
+        if not input_path.is_absolute():
+            input_path = MODEL_ROOT / input_path
+        input_path = input_path.resolve()
+        if not input_path.is_file():
+            raise FileNotFoundError(f"Input video does not exist: {input_path}")
+        camera_id = video["camera_id"]
+        if not isinstance(camera_id, str) or not camera_id.strip():
+            raise ValueError("video.camera_id must be a non-empty camera identifier.")
+        if camera_id not in camera_ids:
+            raise ValueError(f"Invalid camera ID '{camera_id}' in video.camera_id.")
+        for key in ("output", "csv_output"):
+            value = video[key]
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"video.{key} must be a non-empty output path.")
+        video_output = Path(video["output"])
+        csv_output = Path(video["csv_output"])
+        if not video_output.is_absolute():
+            video_output = MODEL_ROOT / video_output
+        if not csv_output.is_absolute():
+            csv_output = MODEL_ROOT / csv_output
+        if video_output.suffix.lower() != ".mp4":
+            raise ValueError("video.output must use the .mp4 extension.")
+        for key in ("display", "save_video", "save_csv"):
+            if type(video[key]) is not bool:
+                raise ValueError(f"video.{key} must be true or false.")
+        video_config = {
+            "input": input_path,
+            "camera_id": camera_id,
+            "output": video_output.resolve(),
+            "csv_output": csv_output.resolve(),
+            "display": video["display"],
+            "save_video": video["save_video"],
+            "save_csv": video["save_csv"],
+        }
+
     return {
+        "mode": mode,
         "model": {"checkpoint": checkpoint_path, "device": device},
         "monitoring": {
             "report_interval": float(report_interval),
@@ -323,6 +430,8 @@ def load_monitoring_config(
             "zone_config_dir": zone_config_dir,
             "terminal_only": monitoring["terminal_only"],
             "live_video": monitoring["live_video"],
+            "selected_zone": selected_zone,
+            "display": display,
         },
         "inference": {
             "threshold": float(threshold),
@@ -330,6 +439,8 @@ def load_monitoring_config(
         },
         "cameras": resolved_cameras,
         "monitoring_zones": resolved_monitoring_zones,
+        "video": video_config,
+        "output_dir": output_dir.resolve(),
     }
 
 
@@ -391,6 +502,21 @@ def build_parser():
         type=Path,
         help="Override the checkpoint path in the YAML configuration.",
     )
+    parser.add_argument("--zone", help="Select a monitoring zone ID or name.")
+    display_group = parser.add_mutually_exclusive_group()
+    display_group.add_argument(
+        "--display",
+        dest="display",
+        action="store_true",
+        help="Show the live multi-camera dashboard.",
+    )
+    display_group.add_argument(
+        "--no-display",
+        dest="display",
+        action="store_false",
+        help="Run live monitoring in the terminal only.",
+    )
+    parser.set_defaults(display=None)
     return parser
 
 
@@ -404,6 +530,24 @@ def main(argv=None):
         config_path,
         checkpoint_override=args.checkpoint,
     )
+    if config["mode"] != "live":
+        raise ValueError("run_monitor.py only launches live mode; use python run.py.")
+    selected_zone = args.zone or config["monitoring"]["selected_zone"]
+    if selected_zone is not None:
+        selected = next(
+            (
+                zone
+                for zone in config["monitoring_zones"]
+                if selected_zone in (zone["id"], zone["name"])
+            ),
+            None,
+        )
+        if selected is None:
+            raise ValueError(f"Monitoring zone '{selected_zone}' is not configured.")
+        selected_zone = selected["id"]
+    display = args.display
+    if display is None:
+        display = config["monitoring"]["display"]
     cameras = load_camera_zone_configs(
         config["cameras"],
         config["monitoring"]["zone_config_dir"],
@@ -427,7 +571,9 @@ def main(argv=None):
         read_timeout_ms=3000,
         terminal_only=config["monitoring"]["terminal_only"],
         live_video=config["monitoring"]["live_video"],
-        show_video=False,
+        show_video=display,
+        fixed_show_video=display,
+        selected_zone=selected_zone,
     )
     try:
         predict_video.run_interactive_cameras(

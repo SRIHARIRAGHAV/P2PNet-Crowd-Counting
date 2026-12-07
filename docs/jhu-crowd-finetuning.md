@@ -1,3 +1,6 @@
+This guide covers preparing JHU-CROWD++ annotations and fine-tuning P2PNet.
+It documents the repository's existing dataset and checkpoint workflow.
+
 # Fine-tuning original P2PNet on JHU-CROWD++
 
 The fine-tuning command in `original_repo/finetune_jhu.py` uses the original

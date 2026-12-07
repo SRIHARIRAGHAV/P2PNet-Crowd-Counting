@@ -1,3 +1,6 @@
+This repository packages P2PNet crowd counting with reusable inference,
+camera-zone monitoring, dataset preparation, and model-evaluation tools.
+
 # P2PNet Crowd Counting
 
 This project packages the existing Tencent P2PNet implementation with image,
@@ -27,8 +30,8 @@ trained checkpoint are not replaced or retrained by the inference commands.
   retains source-frame dimensions independently of display resizing.
 - JSON examples for video and RTSP options. Camera URLs and credentials are
   supplied locally through environment variables, not committed config.
-- YAML-based multi-camera RTSP monitoring through `run_monitor.py`, with
-  configurable checkpoints, zones, and terminal/live modes.
+- Single-command video or YAML-based multi-camera RTSP operation through
+  `run.py`, with reusable `run_monitor.py` and `predict_video.py` CLIs.
 - Camera-specific polygon zones, exclusion masks, optional ground-plane
   homography, and four-second median occupancy publication. These functions
   are optional and do not alter model weights or inference architecture.
@@ -61,14 +64,21 @@ The raw datasets, local video files, model checkpoints, virtual environments,
 and generated results are intentionally excluded from Git by default. The
 provided park video and image examples are not included in a clone.
 
-### Start configured RTSP monitoring
+### Run the configured application
 
-Configure camera URLs through environment variables referenced in
-`configs/monitoring.yaml`, and run `python run_monitor.py`. Select Live Video,
-then select a monitoring group to see every enabled member camera in one
-dashboard. Four cameras appear in a 2x2 grid. The selected checkpoint comes
-from the YAML; update `model.checkpoint` there to use a pretrained or
-fine-tuned checkpoint.
+Edit `mode` and the relevant settings in `configs/monitoring.yaml`, then run:
+
+```bash
+python run.py
+```
+
+In `video` mode the configured recorded video is counted, annotated, and
+written to the configured output paths. In `live` mode the launcher opens the
+selected monitoring group's cameras together in a dashboard. Configure RTSP
+URLs through the environment-variable references in the YAML; camera
+credentials are not stored or printed. Camera zone JSON files must exist under
+the configured `monitoring.zone_config_dir`. `run_monitor.py` and
+`predict_video.py` remain available for advanced CLI use.
 
 ## Tested environment and requirements
 

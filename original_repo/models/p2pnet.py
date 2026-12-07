@@ -1,3 +1,8 @@
+"""Define the vendored P2PNet point-based crowd-counting architecture.
+
+Existing checkpoints and inference wrappers depend on this model definition.
+"""
+
 import torch
 import torch.nn.functional as F
 from torch import nn

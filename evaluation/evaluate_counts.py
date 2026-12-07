@@ -1,3 +1,8 @@
+"""Evaluate saved crowd-count predictions against ground-truth annotations.
+
+This command reports aggregate count metrics for existing inference outputs.
+"""
+
 import argparse
 import csv
 import sys

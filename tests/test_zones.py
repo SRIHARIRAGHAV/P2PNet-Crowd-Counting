@@ -1,3 +1,5 @@
+"""Tests for polygon validation, camera zone files, and occupancy assignment."""
+
 import json
 import sys
 import tempfile

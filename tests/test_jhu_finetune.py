@@ -1,3 +1,5 @@
+"""Tests for local JHU-CROWD++ preparation and fine-tuning helpers."""
+
 import copy
 import csv
 import os

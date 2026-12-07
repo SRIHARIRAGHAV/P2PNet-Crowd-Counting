@@ -1,3 +1,8 @@
+"""Prepare local JHU-CROWD++ images, annotations, and split manifests.
+
+This preprocessing command creates inputs consumed by the fine-tuning workflow.
+"""
+
 import argparse
 import csv
 import json

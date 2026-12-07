@@ -1,2 +1,5 @@
+# Use Git LFS filters for model checkpoint binaries tracked in this repository.
+# The rules keep fine-tuned checkpoint files under consistent binary handling.
+
 *.pth filter=lfs diff=lfs merge=lfs -text
 outputs/finetuning_jhu/run02/checkpoints/best_mae.pth filter=lfs diff=lfs merge=lfs -text

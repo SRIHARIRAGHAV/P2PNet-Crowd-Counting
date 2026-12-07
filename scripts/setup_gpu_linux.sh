@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Install CUDA-compatible PyTorch and project dependencies on Linux.
+# The script uses the locally selected CUDA environment for inference.
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"

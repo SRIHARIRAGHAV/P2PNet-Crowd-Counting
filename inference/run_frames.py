@@ -1,3 +1,8 @@
+"""Run the standalone image-frame inference and export predictions.
+
+Uses P2PNet checkpoints and the project's shared preprocessing conventions.
+"""
+
 import argparse
 import csv
 import json

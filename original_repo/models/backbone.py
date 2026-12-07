@@ -1,6 +1,8 @@
 # Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
 """
-Backbone modules.
+Feature backbone builders used by the vendored P2PNet architecture.
+
+The module preserves the upstream model's pretrained feature extraction setup.
 """
 from collections import OrderedDict
 

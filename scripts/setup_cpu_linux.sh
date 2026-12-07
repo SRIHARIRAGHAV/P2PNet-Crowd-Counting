@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Install the documented CPU PyTorch and project dependencies on Linux.
+# This setup helper does not alter model checkpoints or dataset contents.
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"

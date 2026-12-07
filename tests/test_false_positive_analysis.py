@@ -1,3 +1,5 @@
+"""Tests for count-threshold analysis and diagnostic inference reporting."""
+
 import sys
 import unittest
 from pathlib import Path

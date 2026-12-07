@@ -1,3 +1,5 @@
+"""Tests for terminal and display zone-monitoring behavior."""
+
 import datetime
 import sys
 import tempfile

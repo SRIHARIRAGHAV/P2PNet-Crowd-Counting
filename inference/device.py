@@ -1,3 +1,8 @@
+"""Resolve the configured automatic, CPU, or CUDA inference device.
+
+Shared by standalone launchers, frame processing, and model evaluation.
+"""
+
 import torch
 
 

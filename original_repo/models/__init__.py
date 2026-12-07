@@ -1,3 +1,8 @@
+"""Expose the vendored P2PNet model construction entry point.
+
+Training and inference import model builders from this package.
+"""
+
 from .p2pnet import build
 
 # build the P2PNet model

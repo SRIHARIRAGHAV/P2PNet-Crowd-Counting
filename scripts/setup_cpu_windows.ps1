@@ -1,3 +1,6 @@
+# Install the project's CPU PyTorch and shared dependencies on Windows.
+# This helper prepares the environment used by the root inference commands.
+
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
