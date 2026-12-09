@@ -115,29 +115,49 @@ def _run_recorded_video(video_path, model, args):
 
     frame_number = 0
     window_created = False
+    update_timer = predict_video.CountUpdateTimer()
+    last_count = None
     try:
         while True:
             ok, frame = capture.read()
             if not ok:
                 break
             frame_number += 1
-            points, _, _, _ = predict_video.prepare_and_infer(
-                frame,
-                model,
-                args.threshold,
-                args.max_long_edge,
+            points = []
+            if update_timer.is_due():
+                try:
+                    points, _, _, _ = predict_video.prepare_and_infer(
+                        frame,
+                        model,
+                        args.threshold,
+                        args.max_long_edge,
+                    )
+                except (RuntimeError, ValueError, TypeError, IndexError, cv2.error) as error:
+                    print(
+                        f"Inference failed for recorded video "
+                        f"({type(error).__name__}); keeping the last count."
+                    )
+                else:
+                    last_count = len(points)
+            status = (
+                predict_video.status_for_count(
+                    last_count,
+                    args.low_max_count,
+                    args.moderate_max_count,
+                )
+                if last_count is not None
+                else "WAITING FOR COUNT"
             )
             predict_video.draw_overlay(
                 frame,
                 points,
                 frame_number,
                 predict_video.timestamp_for_frame(frame_number, fps),
-                predict_video.status_for_count(
-                    len(points),
-                    args.low_max_count,
-                    args.moderate_max_count,
-                ),
+                status,
                 marker_radius=args.marker_radius,
+                marker_points=points,
+                display_count=last_count if last_count is not None else "--",
+                next_update_in=update_timer.seconds_until_due(),
             )
             window_created, should_quit = _show_frame(frame, window_created)
             if should_quit:
@@ -153,6 +173,10 @@ def _run_live_frames(frame_source, model, args, camera_name, rtsp_reader=None):
     window_created = False
     frame_number = 0
     sequence = 0
+    update_timer = predict_video.CountUpdateTimer()
+    last_count = None
+    last_inference_ms = 0.0
+    last_processing_fps = 0.0
     try:
         while True:
             if rtsp_reader is not None:
@@ -193,30 +217,55 @@ def _run_live_frames(frame_source, model, args, camera_name, rtsp_reader=None):
 
             frame_number += 1
             started = datetime.now()
-            points, inference_ms, preprocessing_ms, postprocessing_ms = (
-                predict_video.prepare_and_infer(
-                    frame,
-                    model,
-                    args.threshold,
-                    args.max_long_edge,
+            points = []
+            if update_timer.is_due():
+                try:
+                    (
+                        points,
+                        last_inference_ms,
+                        preprocessing_ms,
+                        postprocessing_ms,
+                    ) = predict_video.prepare_and_infer(
+                        frame,
+                        model,
+                        args.threshold,
+                        args.max_long_edge,
+                    )
+                except (RuntimeError, ValueError, TypeError, IndexError, cv2.error) as error:
+                    print(
+                        f"Inference failed for {camera_name} "
+                        f"({type(error).__name__}); keeping the last count."
+                    )
+                else:
+                    last_count = len(points)
+                    processing_ms = (
+                        last_inference_ms + preprocessing_ms + postprocessing_ms
+                    )
+                    last_processing_fps = (
+                        1000.0 / processing_ms if processing_ms > 0 else 0.0
+                    )
+            crowd_status = (
+                predict_video.status_for_count(
+                    last_count,
+                    args.low_max_count,
+                    args.moderate_max_count,
                 )
+                if last_count is not None
+                else "WAITING FOR COUNT"
             )
-            processing_ms = inference_ms + preprocessing_ms + postprocessing_ms
-            processing_fps = 1000.0 / processing_ms if processing_ms > 0 else 0.0
             predict_video.draw_live_overlay(
                 frame,
                 points,
                 "CONNECTED",
                 frame_number,
                 started.strftime("%Y-%m-%d %H:%M:%S"),
-                inference_ms,
-                processing_fps,
-                predict_video.status_for_count(
-                    len(points),
-                    args.low_max_count,
-                    args.moderate_max_count,
-                ),
+                last_inference_ms,
+                last_processing_fps,
+                crowd_status,
                 marker_radius=args.marker_radius,
+                marker_points=points,
+                display_count=last_count if last_count is not None else "--",
+                next_update_in=update_timer.seconds_until_due(),
             )
             window_created, should_quit = _show_frame(frame, window_created)
             if should_quit:

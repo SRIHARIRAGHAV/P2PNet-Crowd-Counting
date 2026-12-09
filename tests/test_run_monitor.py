@@ -485,9 +485,9 @@ class RunMonitorTests(unittest.TestCase):
                 }
                 self.assertIn("Display Camera 1", camera_rows["Camera 1"])
                 self.assertIn("Count: 1 | Disconnected", camera_rows["Camera 1"])
-                self.assertIn("Count: 0 | Disconnected", camera_rows["Camera 2"])
+                self.assertIn("Count: 1 | Disconnected", camera_rows["Camera 2"])
                 self.assertIn("Count: 1 | Disconnected", camera_rows["Camera 3"])
-                self.assertIn("TOTAL ZONE OCCUPANCY: 2 PEOPLE", output)
+                self.assertIn("TOTAL CROWD COUNT: 3 PEOPLE", output)
 
     def test_disconnected_camera_does_not_stop_healthy_camera_inference(self):
         frame = np.zeros((100, 100, 3), dtype=np.uint8)
@@ -555,7 +555,7 @@ class RunMonitorTests(unittest.TestCase):
             )
 
         self.assertTrue(should_exit)
-        self.assertEqual(len(inferred_cameras), 2)
+        self.assertEqual(len(inferred_cameras), 1)
 
     def test_selecting_a_logical_zone_passes_every_matching_camera(self):
         frame = np.zeros((100, 100, 3), dtype=np.uint8)
@@ -782,7 +782,7 @@ class RunMonitorTests(unittest.TestCase):
             any("Stopped monitoring zone 'Entry'." in line for line in output)
         )
         self.assertTrue(
-            any("Selected Zone: Zone 2 - Queue" in line for line in output)
+            any("Monitoring Cameras:" in line for line in output)
         )
 
     def test_live_video_q_exits_zone_monitoring(self):

@@ -182,7 +182,7 @@ class TerminalZoneMonitorTests(unittest.TestCase):
             )
         )
 
-    def test_reports_interval_and_counts_each_selected_polygon_independently(self):
+    def test_reports_interval_and_keeps_raw_crowd_counts_independent_of_zones(self):
         config = make_zone_config()
         args = SimpleNamespace(
             camera_id="Camera 1",
@@ -237,17 +237,21 @@ class TerminalZoneMonitorTests(unittest.TestCase):
 
         records = [line for line in output if line.startswith("2026-")]
         self.assertEqual(len(records), 3)
-        self.assertIn("  2           1", records[0])
-        self.assertIn("  4           1", records[1])
-        self.assertIn("  6           1", records[2])
-        self.assertTrue(
-            any("Stopped monitoring zone 'West'." in line for line in output)
+        self.assertEqual(
+            [
+                record.partition("Camera 1")[2].split()[1]
+                for record in records
+            ],
+            ["1", "1", "1"],
         )
         self.assertTrue(
-            any("Stopped monitoring zone 'East'." in line for line in output)
+            any("Stopped monitoring camera group 'West'." in line for line in output)
+        )
+        self.assertTrue(
+            any("Stopped monitoring camera group 'East'." in line for line in output)
         )
 
-    def test_live_video_renders_detections_and_zones_but_terminal_mode_does_not(self):
+    def test_live_video_does_not_render_zone_overlays_or_stale_detections(self):
         frame = np.zeros((100, 100, 3), dtype=np.uint8)
         config = make_zone_config()
         args = SimpleNamespace(
@@ -292,7 +296,7 @@ class TerminalZoneMonitorTests(unittest.TestCase):
             )
 
         draw_points.assert_called_once()
-        draw_zones.assert_called_once()
+        draw_zones.assert_not_called()
         named_window.assert_called_once()
         imshow.assert_called_once()
         wait_key.assert_called_once_with(1)

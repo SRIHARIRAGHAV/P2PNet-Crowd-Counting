@@ -28,6 +28,7 @@ from PIL import Image
 MODEL_ROOT = Path(__file__).resolve().parent
 REPOSITORY = MODEL_ROOT / "original_repo"
 LIVE_WINDOW_NAME = "P2PNet Live Crowd Monitoring"
+COUNT_UPDATE_INTERVAL = 5.0
 sys.path.insert(0, str(REPOSITORY))
 
 from inference.device import resolve_device
@@ -51,6 +52,29 @@ from inference.zones import (
     zone_overlaps,
 )
 from models import build_model
+
+
+class CountUpdateTimer:
+    def __init__(self):
+        self.last_attempt_at = None
+
+    def is_due(self):
+        now = time.monotonic()
+        if (
+            self.last_attempt_at is None
+            or now - self.last_attempt_at >= COUNT_UPDATE_INTERVAL
+        ):
+            self.last_attempt_at = now
+            return True
+        return False
+
+    def seconds_until_due(self):
+        if self.last_attempt_at is None:
+            return 0.0
+        return max(
+            0.0,
+            COUNT_UPDATE_INTERVAL - (time.monotonic() - self.last_attempt_at),
+        )
 
 
 def parse_args(argv=None):
@@ -1055,12 +1079,30 @@ def draw_overlay(
     status,
     marker_radius=2,
     marker_points=None,
+    display_count=None,
+    next_update_in=None,
 ):
     height, width = frame.shape[:2]
     scale = max(0.35, min(0.65, width / 1000.0 * 0.58))
     line_height = max(22, int(30 * scale / 0.58))
     panel_width = min(width, max(320, int(width * 0.48)))
-    panel_height = min(height, line_height * 5 + 14)
+    lines = [
+        ("SAFE LENS AI - CROWD COUNTING", (255, 255, 255), 1),
+        (
+            "CROWD COUNT: "
+            + str(len(points) if display_count is None else display_count),
+            (0, 230, 255),
+            2,
+        ),
+        (f"FRAME NUMBER: {frame_number}", (255, 255, 255), 1),
+        (f"TIMESTAMP: {timestamp}", (255, 255, 255), 1),
+        (f"STATUS: {status} (DEMO ONLY)", (120, 255, 120), 1),
+    ]
+    if next_update_in is not None:
+        lines.append(
+            (f"NEXT COUNT UPDATE: {next_update_in:.1f}s", (255, 255, 255), 1)
+        )
+    panel_height = min(height, line_height * len(lines) + 14)
 
     panel = frame[:panel_height, :panel_width]
     shade = panel.copy()
@@ -1069,13 +1111,6 @@ def draw_overlay(
 
     margin_x = max(8, int(14 * scale / 0.58))
     y = max(18, int(24 * scale / 0.58))
-    lines = [
-        ("SAFE LENS AI - CROWD COUNTING", (255, 255, 255), 1),
-        (f"CROWD COUNT: {len(points)}", (0, 230, 255), 2),
-        (f"FRAME NUMBER: {frame_number}", (255, 255, 255), 1),
-        (f"TIMESTAMP: {timestamp}", (255, 255, 255), 1),
-        (f"STATUS: {status} (DEMO ONLY)", (120, 255, 120), 1),
-    ]
     for text, color, thickness in lines:
         cv2.putText(
             frame,
@@ -1108,6 +1143,8 @@ def draw_live_overlay(
     performance=None,
     marker_radius=2,
     marker_points=None,
+    display_count=None,
+    next_update_in=None,
 ):
     height, width = frame.shape[:2]
     scale = max(0.35, min(0.65, width / 1000.0 * 0.58))
@@ -1123,7 +1160,12 @@ def draw_live_overlay(
     performance = performance or {}
     lines = [
         ("SAFE LENS AI - LIVE CROWD MONITORING", (255, 255, 255), 1),
-        (f"CROWD COUNT: {len(points)}", (0, 230, 255), 2),
+        (
+            "CROWD COUNT: "
+            + str(len(points) if display_count is None else display_count),
+            (0, 230, 255),
+            2,
+        ),
         (f"CAMERA STATUS: {camera_status}", status_color, 1),
         (f"FRAME NUMBER: {frame_number}", (255, 255, 255), 1),
         (f"STREAM TIMESTAMP: {timestamp}", (255, 255, 255), 1),
@@ -1182,6 +1224,10 @@ def draw_live_overlay(
         ),
         (f"CROWD STATUS: {crowd_status} (DEMO ONLY)", (120, 255, 120), 1),
     ]
+    if next_update_in is not None:
+        lines.append(
+            (f"NEXT COUNT UPDATE: {next_update_in:.1f}s", (255, 255, 255), 1)
+        )
     panel_height = min(height, line_height * len(lines) + 16)
     panel = frame[:panel_height, :panel_width]
     shade = panel.copy()
@@ -1467,6 +1513,8 @@ def run_rtsp(args, model, source, capture_factory=None):
     }
     processed_frames = 0
     last_sequence = 0
+    count_update_timer = CountUpdateTimer()
+    last_count = None
     last_frame = None
     last_frame_number = 0
     last_points = np.empty((0, 2), dtype=np.float32)
@@ -1514,6 +1562,39 @@ def run_rtsp(args, model, source, capture_factory=None):
                 "total": publication["total"],
                 "sample_count": publication["sample_count"],
             })
+
+    def initialize_recording(frame):
+        nonlocal writer, recording_size, recording_started
+        if output_path is None:
+            return
+        frame_size = (frame.shape[1], frame.shape[0])
+        if recording_size is None:
+            recording_fps = (
+                reader.source_fps
+                if reader.source_fps > 0
+                else args.recording_fps
+            )
+            writer = cv2.VideoWriter(
+                str(temporary_video),
+                cv2.VideoWriter_fourcc(*"mp4v"),
+                recording_fps,
+                frame_size,
+            )
+            if not writer.isOpened():
+                writer.release()
+                writer = None
+                raise RuntimeError(
+                    f"OpenCV could not create RTSP recording "
+                    f"'{output_path}'. Check the output path "
+                    "and MP4 codec support."
+                )
+            recording_size = frame_size
+            recording_started = True
+        elif frame_size != recording_size:
+            raise RuntimeError(
+                "RTSP frame dimensions changed during recording; "
+                "stopping to avoid a corrupt output video."
+            )
 
     reader.start()
     try:
@@ -1573,30 +1654,33 @@ def run_rtsp(args, model, source, capture_factory=None):
                         last_sequence = sequence
                     last_camera_status = camera_status
 
-                    selected = (
-                        frame is not None
-                        and sequence > last_tracker_sequence
-                        and (sequence - 1) % args.frame_skip == 0
+                    new_frame = (
+                        frame is not None and sequence > last_tracker_sequence
                     )
-                    if frame is not None and sequence > last_tracker_sequence:
+                    selected = new_frame and count_update_timer.is_due()
+                    current_points = []
+                    inference_succeeded = False
+                    zone_counts = None
+                    if new_frame:
+                        processing_started = time.perf_counter()
+                        last_frame_number = sequence
+                        last_timestamp = datetime.fromtimestamp(
+                            captured_at
+                        ).astimezone().isoformat(timespec="milliseconds")
+                        last_frame = frame.copy()
                         skipped_sequences = sequence - last_tracker_sequence
                         if selected:
                             if postprocessor is not None and skipped_sequences > 1:
                                 postprocessor.advance(skipped_sequences - 1)
                         else:
-                            last_tracked_points = (
+                            if postprocessor is not None:
                                 postprocessor.advance(skipped_sequences)
-                                if postprocessor is not None
-                                else last_points
+                            last_tracked_points = np.empty(
+                                (0, 2),
+                                dtype=np.float32,
                             )
-                            last_frame = frame.copy()
-                            last_frame_number = sequence
-                            last_timestamp = datetime.fromtimestamp(
-                                captured_at
-                            ).astimezone().isoformat(timespec="milliseconds")
                         last_tracker_sequence = sequence
                     if selected:
-                        processing_started = time.perf_counter()
                         if zone_config is not None and zone_checked_size != frame.shape[:2]:
                             warn_if_camera_frame_changed(zone_config, frame)
                             zone_checked_size = frame.shape[:2]
@@ -1612,83 +1696,70 @@ def run_rtsp(args, model, source, capture_factory=None):
                                 f"{frame.shape[1]}x{frame.shape[0]}, {fps_text}."
                             )
                             first_frame_logged = True
-                        (
-                            last_points,
-                            last_inference_ms,
-                            last_preprocessing_ms,
-                            last_postprocessing_ms,
-                        ) = prepare_and_infer(
-                            frame,
-                            model,
-                            args.threshold,
-                            args.max_long_edge,
-                            getattr(args, "postprocessor", None),
-                        )
-                        last_tracked_points = getattr(
-                            postprocessor,
-                            "tracked_points",
-                            last_points,
-                        )
-                        last_end_to_end_latency_ms = max(
-                            0.0,
-                            (time.time() - captured_at) * 1000.0,
-                        )
-                        zone_counts = None
-                        if zone_config is not None:
-                            zone_counts = zone_assigner.assign(
+                        try:
+                            (
                                 last_points,
-                                frame.shape[1],
-                                frame.shape[0],
-                                frame=frame,
+                                last_inference_ms,
+                                last_preprocessing_ms,
+                                last_postprocessing_ms,
+                            ) = prepare_and_infer(
+                                frame,
+                                model,
+                                args.threshold,
+                                args.max_long_edge,
+                                getattr(args, "postprocessor", None),
                             )
-                            zone_aggregator.submit(zone_counts, time.monotonic())
+                        except (
+                            RuntimeError,
+                            ValueError,
+                            TypeError,
+                            IndexError,
+                            cv2.error,
+                        ) as error:
+                            print(
+                                f"Inference failed for RTSP frame {sequence} "
+                                f"({type(error).__name__}); keeping the last count."
+                            )
+                        else:
+                            inference_succeeded = True
+                            current_points = last_points
+                            last_count = len(last_points)
+                            last_tracked_points = getattr(
+                                postprocessor,
+                                "tracked_points",
+                                last_points,
+                            )
+                            last_end_to_end_latency_ms = max(
+                                0.0,
+                                (time.time() - captured_at) * 1000.0,
+                            )
+                            if zone_config is not None:
+                                zone_counts = zone_assigner.assign(
+                                    last_points,
+                                    frame.shape[1],
+                                    frame.shape[0],
+                                    frame=frame,
+                                )
+                                zone_aggregator.submit(
+                                    zone_counts,
+                                    time.monotonic(),
+                                )
+                    if new_frame:
                         frame_number = sequence
-                        last_frame_number = frame_number
-                        last_timestamp = datetime.fromtimestamp(
-                            captured_at
-                        ).astimezone().isoformat(timespec="milliseconds")
-                        crowd_status = status_for_count(
-                            len(last_points),
-                            args.low_max_count,
-                            args.moderate_max_count,
+                        crowd_status = (
+                            status_for_count(
+                                last_count,
+                                args.low_max_count,
+                                args.moderate_max_count,
+                            )
+                            if last_count is not None
+                            else "WAITING FOR COUNT"
                         )
-
-                        if output_path is not None:
-                            frame_size = (frame.shape[1], frame.shape[0])
-                            if recording_size is None:
-                                recording_fps = (
-                                    reader.source_fps
-                                    if reader.source_fps > 0
-                                    else args.recording_fps
-                                )
-                                writer = cv2.VideoWriter(
-                                    str(temporary_video),
-                                    cv2.VideoWriter_fourcc(*"mp4v"),
-                                    recording_fps,
-                                    frame_size,
-                                )
-                                if not writer.isOpened():
-                                    writer.release()
-                                    writer = None
-                                    raise RuntimeError(
-                                        f"OpenCV could not create RTSP recording "
-                                        f"'{output_path}'. Check the output path "
-                                        "and MP4 codec support."
-                                    )
-                                recording_size = frame_size
-                                recording_started = True
-                            elif frame_size != recording_size:
-                                raise RuntimeError(
-                                    "RTSP frame dimensions changed during recording; "
-                                    "stopping to avoid a corrupt output video."
-                                )
-
-                        last_frame = frame.copy()
                         draw_live_overlay(
                             frame,
-                            last_points,
+                            current_points,
                             camera_status,
-                            frame_number,
+                            sequence,
                             last_timestamp,
                             last_inference_ms,
                             last_processing_fps,
@@ -1707,20 +1778,13 @@ def run_rtsp(args, model, source, capture_factory=None):
                                 "end_to_end_latency_ms": last_end_to_end_latency_ms,
                             },
                             marker_radius=getattr(args, "marker_radius", 2),
-                            marker_points=last_tracked_points,
+                            marker_points=current_points,
+                            display_count=(
+                                last_count if last_count is not None else "--"
+                            ),
+                            next_update_in=count_update_timer.seconds_until_due(),
                         )
-                        if zone_config is not None and not getattr(args, "hide_zone_overlay", False):
-                            draw_zone_overlay(
-                                frame,
-                                zone_config,
-                                last_zone_publication,
-                                last_zone_update,
-                                seconds_until_zone_update(
-                                    time.monotonic(),
-                                    started,
-                                    DEFAULT_WINDOW_SECONDS,
-                                ),
-                            )
+                        initialize_recording(frame)
                         if writer is not None:
                             writer.write(frame)
 
@@ -1729,29 +1793,38 @@ def run_rtsp(args, model, source, capture_factory=None):
                             1e-9,
                         )
                         processing_ms = processing_seconds * 1000.0
-                        count_stats.add(len(last_points))
-                        inference_stats.add(last_inference_ms)
-                        preprocessing_stats.add(last_preprocessing_ms)
-                        postprocessing_stats.add(last_postprocessing_ms)
-                        processing_stats.add(processing_ms)
-                        end_to_end_latency_stats.add(last_end_to_end_latency_ms)
-                        processed_frames += 1
-                        rolling_performance.add(
-                            last_preprocessing_ms,
-                            last_inference_ms,
-                            last_postprocessing_ms,
-                            processing_ms,
+                        count_stats.add(
+                            last_count if last_count is not None else 0
                         )
-                        last_performance = rolling_performance.snapshot()
+                        processing_stats.add(processing_ms)
+                        processed_frames += 1
                         latest_resources = resource_monitor.sample()
                         cpu_stats.add(latest_resources["cpu_percent"])
                         last_processing_fps = last_performance["processing_fps"]
+                        if inference_succeeded:
+                            inference_stats.add(last_inference_ms)
+                            preprocessing_stats.add(last_preprocessing_ms)
+                            postprocessing_stats.add(last_postprocessing_ms)
+                            end_to_end_latency_stats.add(
+                                last_end_to_end_latency_ms
+                            )
+                            rolling_performance.add(
+                                last_preprocessing_ms,
+                                last_inference_ms,
+                                last_postprocessing_ms,
+                                processing_ms,
+                            )
+                            last_performance = rolling_performance.snapshot()
 
                         csv_writer.writerow({
                             "frame_number": frame_number,
                             "stream_timestamp": last_timestamp,
-                            "estimated_crowd_count": len(last_points),
-                            "predicted_head_point_count": len(last_points),
+                            "estimated_crowd_count": (
+                                last_count if last_count is not None else ""
+                            ),
+                            "predicted_head_point_count": (
+                                last_count if last_count is not None else ""
+                            ),
                             "preprocessing_time_ms": (
                                 f"{last_preprocessing_ms:.3f}"
                             ),
@@ -1800,7 +1873,8 @@ def run_rtsp(args, model, source, capture_factory=None):
                             "occupancy_window_published": zone_published_this_frame,
                         })
                         print(
-                            f"Frame {frame_number}: {len(last_points)} people, "
+                            f"Frame {frame_number}: "
+                            f"{last_count if last_count is not None else 'N/A'} people, "
                             f"inference {last_performance['inference_ms']:.1f} ms "
                             f"({last_performance['inference_fps']:.2f} FPS), "
                             f"processing {last_processing_fps:.2f} FPS, "
@@ -1842,14 +1916,7 @@ def run_rtsp(args, model, source, capture_factory=None):
                             last_frame,
                             viewport_size,
                         )
-                        display_points = map_points_to_display(
-                            last_points,
-                            display_transform,
-                        )
-                        display_tracked_points = map_points_to_display(
-                            last_tracked_points,
-                            display_transform,
-                        )
+                        display_points = np.empty((0, 2), dtype=np.float32)
                         draw_live_overlay(
                             display_frame,
                             display_points,
@@ -1858,10 +1925,14 @@ def run_rtsp(args, model, source, capture_factory=None):
                             last_timestamp,
                             last_inference_ms,
                             last_processing_fps,
-                            status_for_count(
-                                len(last_points),
-                                args.low_max_count,
-                                args.moderate_max_count,
+                            (
+                                status_for_count(
+                                    last_count,
+                                    args.low_max_count,
+                                    args.moderate_max_count,
+                                )
+                                if last_count is not None
+                                else "WAITING FOR COUNT"
                             ),
                             {
                                 **last_performance,
@@ -1877,20 +1948,12 @@ def run_rtsp(args, model, source, capture_factory=None):
                                 "end_to_end_latency_ms": last_end_to_end_latency_ms,
                             },
                             marker_radius=getattr(args, "marker_radius", 2),
-                            marker_points=display_tracked_points,
+                            marker_points=display_points,
+                            display_count=(
+                                last_count if last_count is not None else "--"
+                            ),
+                            next_update_in=count_update_timer.seconds_until_due(),
                         )
-                        if zone_config is not None and not getattr(args, "hide_zone_overlay", False):
-                            draw_zone_overlay(
-                                display_frame,
-                                zone_config,
-                                last_zone_publication,
-                                last_zone_update,
-                                seconds_until_zone_update(
-                                    time.monotonic(),
-                                    started,
-                                    DEFAULT_WINDOW_SECONDS,
-                                ),
-                            )
                         cv2.imshow(LIVE_WINDOW_NAME, display_frame)
                         display_key = cv2.waitKey(1) & 0xFF
                         last_display_ms = (
@@ -2149,24 +2212,21 @@ def monitor_selected_zone(
     wall_clock=datetime.now,
 ):
     zone = zone_config["zones"][zone_index]
-    selected_config = dict(zone_config)
-    selected_config["zones"] = [zone]
-    zone_assigner = ZoneAssigner(selected_config)
     show_video = getattr(args, "show_video", False)
-    overlay_assigner = ZoneAssigner(zone_config) if show_video else None
     next_report = clock() + args.report_interval
     last_prediction = None
     last_prediction_at = None
     last_status = None
-    checked_frame_size = None
     interrupted = False
     display_window_created = False
     postprocessor = getattr(args, "postprocessor", None)
     last_tracker_sequence = last_sequence
-    last_overlay_counts = None
+    update_timer = CountUpdateTimer()
+    last_count = None
+    last_inference_ms = 0.0
 
     output_fn(f"\nCamera No    : {args.camera_id}")
-    output_fn(f"Selected Zone: Zone {zone_index + 1} - {zone['name']}")
+    output_fn(f"Selected Camera Group: {zone['name']}")
     output_fn("\nTimestamp            Camera     Frame No    Crowd Count  Status")
 
     try:
@@ -2192,101 +2252,79 @@ def monitor_selected_zone(
                 last_status = camera_status
 
             prediction_updated = False
+            current_points = []
             if frame is not None and sequence > last_tracker_sequence:
                 sequence_gap = sequence - last_tracker_sequence
-                should_infer = (sequence - 1) % args.frame_skip == 0
+                should_infer = update_timer.is_due()
                 if should_infer:
                     if postprocessor is not None and sequence_gap > 1:
                         postprocessor.advance(sequence_gap - 1)
                 elif postprocessor is not None:
                     postprocessor.advance(sequence_gap)
                 last_tracker_sequence = sequence
-
-            if frame is not None and sequence == last_tracker_sequence and (
-                sequence - 1
-            ) % args.frame_skip == 0:
-                if checked_frame_size != frame.shape[:2]:
-                    warn_if_camera_frame_changed(zone_config, frame)
-                    checked_frame_size = frame.shape[:2]
-                points, _, _, _ = prepare_and_infer(
-                    frame,
-                    model,
-                    args.threshold,
-                    args.max_long_edge,
-                    postprocessor,
-                )
-                tracked_points = getattr(
-                    postprocessor,
-                    "tracked_points",
-                    points,
-                )
-                counts = zone_assigner.assign(
-                    points,
-                    frame.shape[1],
-                    frame.shape[0],
-                    frame=frame,
-                )
+                if should_infer:
+                    try:
+                        (
+                            points,
+                            last_inference_ms,
+                            _,
+                            _,
+                        ) = prepare_and_infer(
+                            frame,
+                            model,
+                            args.threshold,
+                            args.max_long_edge,
+                            postprocessor,
+                        )
+                    except (
+                        RuntimeError,
+                        ValueError,
+                        TypeError,
+                        IndexError,
+                        cv2.error,
+                    ) as error:
+                        output_fn(
+                            f"Inference failed for camera '{args.camera_id}' "
+                            f"({type(error).__name__}); keeping the last count."
+                        )
+                    else:
+                        current_points = points
+                        last_count = len(points)
+                        last_prediction = (sequence, last_count)
+                        prediction_updated = True
                 if show_video:
-                    last_overlay_counts = overlay_assigner.assign(
-                        points,
-                        frame.shape[1],
-                        frame.shape[0],
-                        frame=frame,
+                    crowd_status = (
+                        status_for_count(
+                            last_count,
+                            getattr(args, "low_max_count", 20),
+                            getattr(args, "moderate_max_count", 50),
+                        )
+                        if last_count is not None
+                        else "WAITING FOR COUNT"
                     )
-                last_prediction = (sequence, counts[zone["name"]])
-                prediction_updated = True
-                if show_video:
-                    display_frame = frame.copy()
-                    draw_head_points(
-                        display_frame,
-                        tracked_points,
+                    timestamp = wall_clock().strftime("%Y-%m-%d %H:%M:%S")
+                    draw_live_overlay(
+                        frame,
+                        current_points,
+                        current_status,
+                        sequence,
+                        timestamp,
+                        last_inference_ms,
+                        0.0,
+                        crowd_status,
                         marker_radius=getattr(args, "marker_radius", 2),
-                    )
-                    draw_zone_overlay(
-                        display_frame,
-                        zone_config,
-                        {
-                            "zone_counts": last_overlay_counts,
-                            "total": sum(last_overlay_counts.values()),
-                        },
-                        None,
-                        0,
+                        marker_points=current_points,
+                        display_count=(
+                            last_count if last_count is not None else "--"
+                        ),
+                        next_update_in=update_timer.seconds_until_due(),
                     )
                     if not display_window_created:
                         cv2.namedWindow(LIVE_WINDOW_NAME, cv2.WINDOW_NORMAL)
                         display_window_created = True
-                    cv2.imshow(LIVE_WINDOW_NAME, display_frame)
+                    cv2.imshow(LIVE_WINDOW_NAME, frame)
                     if cv2.waitKey(1) & 0xFF == ord("q"):
                         return last_sequence, True
-            elif frame is not None and show_video:
-                tracked_points = getattr(
-                    postprocessor,
-                    "tracked_points",
-                    np.empty((0, 2), dtype=np.float32),
-                )
-                display_frame = frame.copy()
-                draw_head_points(
-                    display_frame,
-                    tracked_points,
-                    marker_radius=getattr(args, "marker_radius", 2),
-                )
-                if last_overlay_counts is not None:
-                    draw_zone_overlay(
-                        display_frame,
-                        zone_config,
-                        {
-                            "zone_counts": last_overlay_counts,
-                            "total": sum(last_overlay_counts.values()),
-                        },
-                        None,
-                        0,
-                    )
-                if not display_window_created:
-                    cv2.namedWindow(LIVE_WINDOW_NAME, cv2.WINDOW_NORMAL)
-                    display_window_created = True
-                cv2.imshow(LIVE_WINDOW_NAME, display_frame)
-                if cv2.waitKey(1) & 0xFF == ord("q"):
-                    return last_sequence, True
 
             current_time = clock()
             if prediction_updated:
@@ -2321,7 +2359,7 @@ def monitor_selected_zone(
         interrupted = True
     finally:
         if interrupted:
-            output_fn(f"\nStopped monitoring zone '{zone['name']}'.")
+            output_fn(f"\nStopped monitoring camera group '{zone['name']}'.")
         if display_window_created:
             cv2.destroyWindow(LIVE_WINDOW_NAME)
     return last_sequence, False
@@ -2547,7 +2585,7 @@ def render_camera_dashboard(
     )
     cv2.putText(
         canvas,
-        f"LIVE VIDEO | {zone_id}: {zone_name}",
+        "LIVE CAMERA MONITOR",
         (12, min(25, header_height - 4)),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.62,
@@ -2557,7 +2595,7 @@ def render_camera_dashboard(
     )
     cv2.putText(
         canvas,
-        f"TOTAL ZONE OCCUPANCY: {total_text}",
+        f"TOTAL CROWD COUNT: {total_text}",
         (12, min(51, header_height - 4)),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.5,
@@ -2635,20 +2673,6 @@ def render_camera_dashboard(
             )
         else:
             display_frame = frame.copy()
-            _draw_camera_polygons(
-                display_frame,
-                camera.get("zone_config"),
-            )
-            points = monitor.get(
-                "tracked_points",
-                monitor.get("last_points"),
-            )
-            if points is not None:
-                draw_head_points(
-                    display_frame,
-                    points,
-                    marker_radius=monitor.get("marker_radius", 2),
-                )
             video, _ = fit_frame_to_display(
                 display_frame,
                 (tile_width, video_height),
@@ -2663,6 +2687,11 @@ def render_camera_dashboard(
             if inference_ms is None
             else f"{inference_ms:.1f} ms / {1000.0 / max(inference_ms, 0.01):.1f} FPS"
         )
+        update_timer = monitor.get("count_update_timer")
+        if update_timer is not None:
+            performance += (
+                f" | NEXT UPDATE: {update_timer.seconds_until_due():.1f}s"
+            )
         _draw_dashboard_text(
             tile,
             f"FRAME: {monitor.get('sequence', 'N/A')} | COUNT: {count_text} | {performance}",
@@ -2705,26 +2734,12 @@ def monitor_cameras_for_zone(
             )
         camera_ids.add(camera_id)
         zone_config = camera.get("zone_config")
-        zone = None
-        if zone_config and zone_config["zones"]:
-            if is_monitoring_group:
-                selected_config = zone_config
-            else:
-                zone = next(
-                    zone for zone in zone_config["zones"]
-                    if zone["name"] == zone_name
-                )
-                selected_config = dict(zone_config)
-                selected_config["zones"] = [zone]
-            assigner = ZoneAssigner(selected_config)
-        else:
-            assigner = None
         monitors.append({
             "camera": camera,
             "zone_config": zone_config,
-            "zone": zone,
+            "zone": None,
             "sequence": camera.get("sequence", 0),
-            "assigner": assigner,
+            "assigner": None,
             "checked_frame_size": None,
             "last_prediction": None,
             "last_prediction_at": None,
@@ -2738,23 +2753,18 @@ def monitor_cameras_for_zone(
             "tracker_sequence": camera.get("sequence", 0),
             "inference_ms": None,
             "inference_error": None,
+            "count_update_timer": CountUpdateTimer(),
             "latest_frame": None,
             "camera_status": "CONNECTING",
             "display_status": "CONNECTING",
-            "display_error": (
-                "No camera-specific polygon configuration."
-                if assigner is None
-                else None
-            ),
+            "display_error": None,
             "failure_reason": camera.get("reader_start_error"),
             "finished": False,
             "count": None,
             "marker_radius": getattr(args, "marker_radius", 2),
         })
 
-    selected_zone_label = f"{zone_id} - {display_zone_name}"
-    output_fn(f"\nSelected Zone: {selected_zone_label}")
-    output_fn("Associated Cameras:")
+    output_fn("\nMonitoring Cameras:")
     for monitor in monitors:
         camera = monitor["camera"]
         output_fn(f"- {camera['name']} ({camera['camera_id']})")
@@ -2767,6 +2777,10 @@ def monitor_cameras_for_zone(
         while True:
             for monitor in monitors:
                 camera = monitor["camera"]
+                monitor["tracked_points"] = np.empty(
+                    (0, 2),
+                    dtype=np.float32,
+                )
                 reader = camera.get("reader")
                 if reader is None:
                     monitor["camera_status"] = "UNAVAILABLE"
@@ -2792,13 +2806,6 @@ def monitor_cameras_for_zone(
                 monitor["camera_status"] = camera_status
                 monitor["finished"] = reader_finished
 
-                if monitor["assigner"] is None:
-                    monitor["display_status"] = (
-                        f"{camera_status} - NO ZONE CONFIG"
-                        if camera_status == "CONNECTED"
-                        else camera_status
-                    )
-                    continue
                 monitor["display_status"] = (
                     "INFERENCE ERROR"
                     if monitor["inference_error"]
@@ -2816,11 +2823,9 @@ def monitor_cameras_for_zone(
                     1,
                     sequence - monitor["tracker_sequence"],
                 )
-                if (sequence - 1) % args.frame_skip != 0:
+                if not monitor["count_update_timer"].is_due():
                     if monitor["postprocessor"] is not None:
-                        monitor["tracked_points"] = (
-                            monitor["postprocessor"].advance(sequence_gap)
-                        )
+                        monitor["postprocessor"].advance(sequence_gap)
                     monitor["tracker_sequence"] = sequence
                     continue
                 if (
@@ -2829,9 +2834,6 @@ def monitor_cameras_for_zone(
                 ):
                     monitor["postprocessor"].advance(sequence_gap - 1)
                 monitor["tracker_sequence"] = sequence
-                if monitor["checked_frame_size"] != frame.shape[:2]:
-                    warn_if_camera_frame_changed(monitor["zone_config"], frame)
-                    monitor["checked_frame_size"] = frame.shape[:2]
                 try:
                     points, inference_ms, _, _ = prepare_and_infer(
                         frame,
@@ -2839,17 +2841,6 @@ def monitor_cameras_for_zone(
                         args.threshold,
                         args.max_long_edge,
                         monitor["postprocessor"],
-                    )
-                    monitor["tracked_points"] = getattr(
-                        monitor["postprocessor"],
-                        "tracked_points",
-                        points,
-                    )
-                    counts = monitor["assigner"].assign(
-                        points,
-                        frame.shape[1],
-                        frame.shape[0],
-                        frame=frame,
                     )
                 except (RuntimeError, ValueError, TypeError, IndexError, cv2.error) as error:
                     monitor["inference_error"] = (
@@ -2861,7 +2852,12 @@ def monitor_cameras_for_zone(
                         f"({type(error).__name__}); other cameras remain active."
                     )
                 else:
-                    count = sum(counts.values())
+                    monitor["tracked_points"] = getattr(
+                        monitor["postprocessor"],
+                        "tracked_points",
+                        points,
+                    )
+                    count = len(points)
                     monitor["last_prediction"] = (sequence, count)
                     monitor["last_points"] = points.copy()
                     monitor["count"] = count
@@ -2890,8 +2886,8 @@ def monitor_cameras_for_zone(
             if current_time >= next_report:
                 lines = [
                     "=" * 50,
-                    f"LIVE MONITORING - {zone_id}",
-                    f"ZONE NAME: {display_zone_name}",
+                    "LIVE MONITORING",
+                    f"CAMERA GROUP: {display_zone_name}",
                     "=" * 50,
                     "",
                 ]
@@ -2912,11 +2908,6 @@ def monitor_cameras_for_zone(
                     }.get(monitor["display_status"], monitor["display_status"])
                     if monitor["inference_error"]:
                         status = "Inference error"
-                    elif (
-                        monitor["assigner"] is None
-                        and monitor["camera_status"] == "CONNECTED"
-                    ):
-                        status = "Connected (no polygon config)"
                     lines.append(
                         f"{camera['camera_id']} | {camera['name']} | "
                         f"Frame: {monitor['sequence']} | "
@@ -2925,17 +2916,15 @@ def monitor_cameras_for_zone(
                 lines.extend(["", "-" * 50])
                 if total_count is None:
                     total_line = (
-                        "TOTAL ZONE OCCUPANCY: N/A (no camera counts available)"
+                        "TOTAL CROWD COUNT: N/A (no camera counts available)"
                     )
                 elif unavailable_count:
                     total_line = (
-                        f"TOTAL ZONE OCCUPANCY: {total_count} PEOPLE "
+                        f"TOTAL CROWD COUNT: {total_count} PEOPLE "
                         f"(PARTIAL: {unavailable_count} camera count(s) unavailable)"
                     )
                 else:
-                    total_line = (
-                        f"TOTAL ZONE OCCUPANCY: {total_count} PEOPLE"
-                    )
+                    total_line = f"TOTAL CROWD COUNT: {total_count} PEOPLE"
                 lines.extend([total_line, "-" * 50])
                 _emit_monitor_table_rows(output_fn, lines, report_row_count)
                 report_row_count = len(lines)
@@ -3513,6 +3502,8 @@ def main(argv=None):
     processed_frames = 0
     decoded_frames = 0
     video_started = time.perf_counter()
+    count_update_timer = CountUpdateTimer()
+    last_count = None
     next_report = video_started + args.report_interval
     display_window_created = False
     stopped_by_user = False
@@ -3614,28 +3605,31 @@ def main(argv=None):
                             zone_published_this_frame = zone_publication is not None
                     else:
                         zone_publication = None
-                    if frame_index % args.frame_skip:
-                        skipped_points = args.postprocessor.advance()
-                        if len(skipped_points):
-                            draw_head_points(
-                                frame,
-                                skipped_points,
-                                marker_radius=args.marker_radius,
+                    if not count_update_timer.is_due():
+                        if args.postprocessor is not None:
+                            args.postprocessor.advance()
+                        status = (
+                            status_for_count(
+                                last_count,
+                                args.low_max_count,
+                                args.moderate_max_count,
                             )
-                        if zone_config is not None and not getattr(args, "hide_zone_overlay", False):
-                            draw_zone_overlay(
-                                frame,
-                                zone_config,
-                                last_zone_publication,
-                                last_zone_update,
-                                seconds_until_zone_update(
-                                    video_timestamp,
-                                    last_zone_publication["window_start"]
-                                    if last_zone_publication is not None
-                                    else 0.0,
-                                    DEFAULT_WINDOW_SECONDS,
-                                ),
-                            )
+                            if last_count is not None
+                            else "WAITING FOR COUNT"
+                        )
+                        draw_overlay(
+                            frame,
+                            [],
+                            frame_number,
+                            timestamp_for_frame(frame_index, source_fps),
+                            status,
+                            marker_radius=args.marker_radius,
+                            marker_points=[],
+                            display_count=(
+                                last_count if last_count is not None else "--"
+                            ),
+                            next_update_in=count_update_timer.seconds_until_due(),
+                        )
                         if writer is not None:
                             writer.write(frame)
                         if show_frame(frame):
@@ -3647,24 +3641,65 @@ def main(argv=None):
                     if zone_config is not None and zone_checked_size != frame.shape[:2]:
                         warn_if_camera_frame_changed(zone_config, frame)
                         zone_checked_size = frame.shape[:2]
-                    (
-                        points,
-                        inference_ms,
-                        preprocessing_ms,
-                        postprocessing_ms,
-                    ) = prepare_and_infer(
-                        frame,
-                        model,
-                        args.threshold,
-                        args.max_long_edge,
-                        getattr(args, "postprocessor", None),
-                    )
+                    try:
+                        (
+                            points,
+                            inference_ms,
+                            preprocessing_ms,
+                            postprocessing_ms,
+                        ) = prepare_and_infer(
+                            frame,
+                            model,
+                            args.threshold,
+                            args.max_long_edge,
+                            getattr(args, "postprocessor", None),
+                        )
+                    except (
+                        RuntimeError,
+                        ValueError,
+                        TypeError,
+                        IndexError,
+                        cv2.error,
+                    ) as error:
+                        print(
+                            f"Inference failed for frame {frame_number} "
+                            f"({type(error).__name__}); keeping the last count."
+                        )
+                        status = (
+                            status_for_count(
+                                last_count,
+                                args.low_max_count,
+                                args.moderate_max_count,
+                            )
+                            if last_count is not None
+                            else "WAITING FOR COUNT"
+                        )
+                        draw_overlay(
+                            frame,
+                            [],
+                            frame_number,
+                            timestamp_for_frame(frame_index, source_fps),
+                            status,
+                            marker_radius=args.marker_radius,
+                            marker_points=[],
+                            display_count=(
+                                last_count if last_count is not None else "--"
+                            ),
+                            next_update_in=count_update_timer.seconds_until_due(),
+                        )
+                        if writer is not None:
+                            writer.write(frame)
+                        if show_frame(frame):
+                            stopped_by_user = True
+                            break
+                        continue
                     tracked_points = getattr(
                         args.postprocessor,
                         "tracked_points",
                         points,
                     )
                     count = len(points)
+                    last_count = count
                     zone_counts = None
                     if zone_config is not None:
                         zone_counts = zone_assigner.assign(
@@ -3687,21 +3722,9 @@ def main(argv=None):
                         status,
                         marker_radius=args.marker_radius,
                         marker_points=tracked_points,
+                        display_count=count,
+                        next_update_in=count_update_timer.seconds_until_due(),
                     )
-                    if zone_config is not None and not getattr(args, "hide_zone_overlay", False):
-                        draw_zone_overlay(
-                            frame,
-                            zone_config,
-                            last_zone_publication,
-                            last_zone_update,
-                            seconds_until_zone_update(
-                                video_timestamp,
-                                last_zone_publication["window_start"]
-                                if last_zone_publication is not None
-                                else 0.0,
-                                DEFAULT_WINDOW_SECONDS,
-                            ),
-                        )
                     if writer is not None:
                         writer.write(frame)
 

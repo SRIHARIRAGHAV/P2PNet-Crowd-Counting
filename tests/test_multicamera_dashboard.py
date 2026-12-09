@@ -178,7 +178,7 @@ class MultiCameraDashboardTests(unittest.TestCase):
                 {"camera": {"camera_id": "Camera 1"}, "last_prediction": (1, 3)},
             ])
 
-    def test_selected_monitoring_group_counts_camera_specific_polygons_in_one_grid(self):
+    def test_selected_monitoring_group_counts_all_people_without_zone_overlays(self):
         left = zone(
             "Entry",
             [[0.0, 0.0], [0.5, 0.0], [0.5, 1.0], [0.0, 1.0]],
@@ -244,6 +244,16 @@ class MultiCameraDashboardTests(unittest.TestCase):
             "available_display_bounds",
             return_value=(800, 500),
         ), mock.patch.object(
+            predict_video,
+            "_draw_camera_polygons",
+        ) as draw_polygons, mock.patch.object(
+            predict_video,
+            "draw_head_points",
+        ) as draw_points, mock.patch.object(
+            predict_video.time,
+            "monotonic",
+            return_value=0.0,
+        ), mock.patch.object(
             predict_video.cv2,
             "namedWindow",
         ) as named_window, mock.patch.object(
@@ -270,22 +280,21 @@ class MultiCameraDashboardTests(unittest.TestCase):
         self.assertTrue(should_exit)
         self.assertEqual(named_window.call_count, 1)
         destroy_window.assert_called_once_with(predict_video.LIVE_WINDOW_NAME)
+        draw_polygons.assert_not_called()
+        draw_points.assert_not_called()
         self.assertEqual(dashboard_frames[0].shape, (500, 800, 3))
         camera_rows = [line for line in output if line.startswith("Camera ")]
         self.assertEqual(len(camera_rows), 4)
         expected = {
             "Camera 1": "Count: 2 | Connected",
             "Camera 2": "Count: 1 | Connected",
-            "Camera 3": "Count: 1 | Connected",
-            "Camera 4": "Count: N/A | Connected (no polygon config)",
+            "Camera 3": "Count: 2 | Connected",
+            "Camera 4": "Count: 1 | Connected",
         }
         for camera_id, expected_text in expected.items():
             row = next(line for line in camera_rows if line.startswith(camera_id + " |"))
             self.assertIn(expected_text, row)
-        self.assertTrue(any(
-            "TOTAL ZONE OCCUPANCY: 4 PEOPLE (PARTIAL:" in line
-            for line in output
-        ))
+        self.assertTrue(any("TOTAL CROWD COUNT: 6 PEOPLE" in line for line in output))
 
     def test_monitoring_zone_selection_lists_members_and_returns_group(self):
         zones = [{
