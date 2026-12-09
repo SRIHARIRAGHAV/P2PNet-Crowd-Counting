@@ -3578,8 +3578,16 @@ def main(argv=None):
                 ],
             )
             csv_writer.writeheader()
+            COUNT_UPDATE_INTERVAL = 5.0
+
+            next_count_update_timestamp = 0.0
+            last_points = []
+            last_tracked_points = []
+            last_count = 0
+            last_zone_counts = None
+
             with torch.inference_mode():
-                while not args.max_frames or processed_frames < args.max_frames:
+              while not args.max_frames or processed_frames < args.max_frames:
                     frame_started = time.perf_counter()
                     ok, frame = capture.read()
                     if not ok:
@@ -3594,7 +3602,6 @@ def main(argv=None):
                     frame_number = frame_index + 1
                     decoded_frames += 1
                     video_timestamp = frame_index / source_fps
-                    zone_published_this_frame = False
                     if zone_aggregator is not None:
                         zone_publication = zone_aggregator.last_published
                         if zone_publication != last_zone_publication:
@@ -3605,43 +3612,37 @@ def main(argv=None):
                             zone_published_this_frame = zone_publication is not None
                     else:
                         zone_publication = None
-                    if not count_update_timer.is_due():
-                        if args.postprocessor is not None:
-                            args.postprocessor.advance()
-                        status = (
-                            status_for_count(
-                                last_count,
-                                args.low_max_count,
-                                args.moderate_max_count,
+                        zone_published_this_frame = False
+                    if frame_index % args.frame_skip:
+                        if (
+                            writer is not None
+                            and zone_config is not None
+                            and not getattr(args, "hide_zone_overlay", False)
+                        ):
+                            draw_zone_overlay(
+                                frame,
+                                zone_config,
+                                last_zone_publication,
+                                last_zone_update,
+                                seconds_until_zone_update(
+                                    video_timestamp,
+                                    last_zone_publication["window_start"]
+                                    if last_zone_publication is not None
+                                    else 0.0,
+                                    DEFAULT_WINDOW_SECONDS,
+                                ),
                             )
-                            if last_count is not None
-                            else "WAITING FOR COUNT"
-                        )
-                        draw_overlay(
-                            frame,
-                            [],
-                            frame_number,
-                            timestamp_for_frame(frame_index, source_fps),
-                            status,
-                            marker_radius=args.marker_radius,
-                            marker_points=[],
-                            display_count=(
-                                last_count if last_count is not None else "--"
-                            ),
-                            next_update_in=count_update_timer.seconds_until_due(),
-                        )
                         if writer is not None:
                             writer.write(frame)
-                        if show_frame(frame):
-                            stopped_by_user = True
-                            break
                         continue
 
                     timestamp = timestamp_for_frame(frame_index, source_fps)
                     if zone_config is not None and zone_checked_size != frame.shape[:2]:
                         warn_if_camera_frame_changed(zone_config, frame)
                         zone_checked_size = frame.shape[:2]
-                    try:
+
+                    # Run inference immediately, then once every 5 seconds of video time.
+                    if video_timestamp >= next_count_update_timestamp:
                         (
                             points,
                             inference_ms,
@@ -3654,17 +3655,46 @@ def main(argv=None):
                             args.max_long_edge,
                             getattr(args, "postprocessor", None),
                         )
-                    except (
-                        RuntimeError,
-                        ValueError,
-                        TypeError,
-                        IndexError,
-                        cv2.error,
-                    ) as error:
-                        print(
-                            f"Inference failed for frame {frame_number} "
-                            f"({type(error).__name__}); keeping the last count."
+
+                        tracked_points = getattr(
+                            args.postprocessor,
+                            "tracked_points",
+                            points,
                         )
+
+                        count = len(points)
+
+                        zone_counts = None
+                        if zone_config is not None:
+                            zone_counts = zone_assigner.assign(
+                                points,
+                                frame.shape[1],
+                                frame.shape[0],
+                                frame=frame,
+                            )
+                            zone_aggregator.submit(zone_counts, video_timestamp)
+
+                        # Cache the latest inference results.
+                        last_points = points
+                        last_tracked_points = tracked_points
+                        last_count = count
+                        last_zone_counts = zone_counts
+
+                        # Schedule the next inference 5 seconds later.
+                        next_count_update_timestamp = (
+                            video_timestamp + COUNT_UPDATE_INTERVAL
+                        )
+
+                    else:
+                        # Reuse the previous result without running inference.
+                        points = last_points
+                        tracked_points = last_tracked_points
+                        count = last_count
+                        zone_counts = last_zone_counts
+
+                        inference_ms = 0.0
+                        preprocessing_ms = 0.0
+                        postprocessing_ms = 0.0
                         status = (
                             status_for_count(
                                 last_count,
