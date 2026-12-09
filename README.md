@@ -108,10 +108,11 @@ From the project directory in PowerShell:
 ```
 
 The last command should report a CPU PyTorch build and `False` for CUDA.
-Video and image inference default to PyTorch's configured intra-op thread count
-(`--threads 0`) and one inter-op thread. No FPS cap is applied. Benchmark 1, 2,
-and 4 intra-op threads on the target machine rather than assuming that
-hyperthreading makes four threads faster.
+`predict_video.py` defaults to two PyTorch intra-op threads and one inter-op
+thread; `inference/run_frames.py` defaults to PyTorch's intra-op setting
+(`--threads 0`). No FPS cap is applied. Benchmark 1, 2, and 4 intra-op threads
+on the target machine rather than assuming that hyperthreading makes four
+threads faster.
 For an explicit OpenMP/MKL environment trial, set these before launching
 Python, and use the same value for `--threads`:
 
@@ -251,7 +252,10 @@ the inference device:
   --input "C:\data\park_video.mp4" `
   --checkpoint .\original_repo\weights\SHTechA.pth `
   --device cpu `
-  --threads 0 `
+  --threads 2 `
+  --interop-threads 1 `
+  --opencv-threads 1 `
+  --channels-last `
   --output .\outputs\park_video\park_crowd_count_output.mp4
 ```
 
@@ -262,11 +266,13 @@ for a short smoke test. Omit `--device` for automatic selection or use
 `--max-long-edge` controls inference resolution while points are mapped back
 to the source frame.
 `--frame-skip N` runs inference once per N decoded frames while retaining every
-source frame in the output video; skipped frames are written without stale
-point overlays. This can increase effective stream coverage, but it does not
-increase the model's per-frame inference speed. `--channels-last` is an
-experimental CPU option and should only be used if the benchmark shows a
-throughput gain and an acceptable count difference.
+source frame in the output video. Existing head tracks are motion-predicted
+and drawn on skipped frames; predicted points are not counted as new
+detections, and tracks expire after their configured missed-frame tolerance.
+This can increase effective stream coverage, but it does not increase the
+model's per-frame inference speed. `--channels-last` is an experimental CPU
+option and should only be used if the benchmark shows a throughput gain and an
+acceptable count difference.
 
 The output MP4 retains source dimensions and frame rate. A sibling
 `park_frame_counts.csv` records counts, preprocessing/inference/postprocessing
@@ -277,6 +283,34 @@ inferred frames. Inference FPS measures model forwards per second; processing
 FPS includes preprocessing, inference, postprocessing, overlays, and recording
 writes, but excludes model initialization. Existing output paths are protected:
 select a new output path or explicitly pass `--overwrite`.
+
+### Repeatable end-to-end CPU profiling
+
+The streaming profiler warms up the model, then measures each stage for 100
+frames without buffering the video in memory. It writes per-frame CSV metrics,
+a JSON summary, and an annotated MP4. Use the same input, checkpoint,
+resolution, and thread settings when comparing runs:
+
+```powershell
+.\.venv-cpu\Scripts\python.exe .\scripts\profile_video.py `
+  --input ".\dataset\video\One person.mp4" `
+  --checkpoint .\outputs\finetuning_jhu\run02\checkpoints\best_mae.pth `
+  --warmup 5 `
+  --max-frames 100 `
+  --max-long-edge 1024 `
+  --threads 2 `
+  --interop-threads 1 `
+  --opencv-threads 1 `
+  --channels-last
+```
+
+The report separates capture, preprocessing, model forward, model
+postprocessing, tracking, drawing, writing, display, and total time. It records
+the actual resized input dimensions, inference and display rates, detection
+counts, process CPU/RAM, system RAM availability, and PyTorch/OpenCV thread
+settings. `--max-long-edge 768` or `640` can be used for resolution trials;
+compare counts and visual quality before adopting a smaller input. Add
+`--no-video` to exclude output encoding, or `--display` to include GUI time.
 
 ## Custom camera zones and occupancy
 

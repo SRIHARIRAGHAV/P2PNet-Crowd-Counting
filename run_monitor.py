@@ -141,7 +141,18 @@ def load_monitoring_config(
         {"selected_zone", "display"},
     )
     inference = config["inference"]
-    _require_mapping(inference, "inference", {"threshold", "frame_skip"})
+    _require_mapping(
+        inference,
+        "inference",
+        {"threshold", "frame_skip"},
+        {
+            "max_long_edge",
+            "cpu_threads",
+            "cpu_interop_threads",
+            "opencv_threads",
+            "channels_last",
+        },
+    )
 
     checkpoint_value = (
         checkpoint_override
@@ -230,6 +241,31 @@ def load_monitoring_config(
     frame_skip = inference["frame_skip"]
     if type(frame_skip) is not int or frame_skip < 1:
         raise ValueError("inference.frame_skip must be a positive integer.")
+    max_long_edge = inference.get("max_long_edge", 1024)
+    if type(max_long_edge) is not int or max_long_edge < 128:
+        raise ValueError("inference.max_long_edge must be an integer of at least 128.")
+    cpu_threads = inference.get("cpu_threads", 2)
+    cpu_interop_threads = inference.get("cpu_interop_threads", 1)
+    opencv_threads = inference.get("opencv_threads", 1)
+    logical_processors = max(1, os.cpu_count() or 1)
+    for key, value in (
+        ("cpu_threads", cpu_threads),
+        ("cpu_interop_threads", cpu_interop_threads),
+    ):
+        if type(value) is not int or not 1 <= value <= logical_processors:
+            raise ValueError(
+                f"inference.{key} must be between 1 and the logical processor count."
+            )
+    if (
+        type(opencv_threads) is not int
+        or not 0 <= opencv_threads <= logical_processors
+    ):
+        raise ValueError(
+            "inference.opencv_threads must be between 0 and the logical processor count."
+        )
+    channels_last = inference.get("channels_last", False)
+    if type(channels_last) is not bool:
+        raise ValueError("inference.channels_last must be true or false.")
 
     cameras = config["cameras"]
     if not isinstance(cameras, list) or not cameras:
@@ -436,6 +472,11 @@ def load_monitoring_config(
         "inference": {
             "threshold": float(threshold),
             "frame_skip": frame_skip,
+            "max_long_edge": max_long_edge,
+            "cpu_threads": cpu_threads,
+            "cpu_interop_threads": cpu_interop_threads,
+            "opencv_threads": opencv_threads,
+            "channels_last": channels_last,
         },
         "cameras": resolved_cameras,
         "monitoring_zones": resolved_monitoring_zones,
@@ -553,17 +594,41 @@ def main(argv=None):
         config["monitoring"]["zone_config_dir"],
     )
 
+    postprocessor_args = predict_video.parse_args([])
+    postprocessor_args.threshold = config["inference"]["threshold"]
+    postprocessor_args.frame_skip = config["inference"]["frame_skip"]
+    postprocessor_args.max_long_edge = config["inference"]["max_long_edge"]
+    postprocessor_args.threads = config["inference"]["cpu_threads"]
+    postprocessor_args.interop_threads = config["inference"][
+        "cpu_interop_threads"
+    ]
+    postprocessor_args.opencv_threads = config["inference"]["opencv_threads"]
+    postprocessor = predict_video.build_postprocessor(postprocessor_args)
+
+    if config["model"]["device"].type == "cpu":
+        predict_video.torch.set_num_threads(postprocessor_args.threads)
+        predict_video.torch.set_num_interop_threads(
+            postprocessor_args.interop_threads
+        )
+        if postprocessor_args.opencv_threads:
+            predict_video.cv2.setNumThreads(postprocessor_args.opencv_threads)
+
     print(f"Using P2PNet checkpoint: {config['model']['checkpoint']}")
     model = predict_video.load_model(
         config["model"]["checkpoint"],
         config["model"]["device"],
     )
+    if (
+        config["model"]["device"].type == "cpu"
+        and config["inference"]["channels_last"]
+    ):
+        model.to(memory_format=predict_video.torch.channels_last)
     print(f"Using inference device: {config['model']['device']}")
     monitor_args = argparse.Namespace(
         report_interval=config["monitoring"]["report_interval"],
-        frame_skip=config["inference"]["frame_skip"],
+        frame_skip=postprocessor_args.frame_skip,
         threshold=config["inference"]["threshold"],
-        max_long_edge=1024,
+        max_long_edge=postprocessor_args.max_long_edge,
         marker_radius=2,
         reconnect_interval=3.0,
         max_reconnect_attempts=10,
@@ -575,6 +640,7 @@ def main(argv=None):
         fixed_show_video=display,
         selected_zone=selected_zone,
     )
+    monitor_args.postprocessor = postprocessor
     try:
         predict_video.run_interactive_cameras(
             monitor_args,

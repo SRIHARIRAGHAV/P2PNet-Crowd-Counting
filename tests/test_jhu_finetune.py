@@ -30,7 +30,7 @@ VALID_CONFIG = {
         "pretrained_checkpoint": "original_repo/weights/SHTechA.pth",
     },
     "dataset": {
-        "root": "/home/prodisyn_innovations/hari/P2PNet-Selected-Model/dataset/JHU-CROWD++",
+        "root": "dataset/JHU-CROWD++",
         "annotation_policy": "exclude_out_of_bounds",
     },
     "training": {
@@ -263,10 +263,7 @@ class FineTuneConfigTests(unittest.TestCase):
         )
         self.assertEqual(
             args.dataset_root,
-            Path(
-                "/home/prodisyn_innovations/hari/P2PNet-Selected-Model/"
-                "dataset/JHU-CROWD++"
-            ),
+            REPOSITORY_ROOT / "dataset" / "JHU-CROWD++",
         )
         self.assertEqual(args.annotation_policy, "exclude_out_of_bounds")
         self.assertEqual(args.epochs, 100)

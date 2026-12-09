@@ -101,6 +101,7 @@ def test_video_zone_publication_flag_matches_frame_update(
             str(checkpoint_path),
             "--device",
             "cpu",
+            "--no-display",
             "--max-frames",
             "1",
         ]

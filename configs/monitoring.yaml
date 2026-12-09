@@ -20,6 +20,11 @@ monitoring:
 inference:
   threshold: 0.5
   frame_skip: 1
+  max_long_edge: 1024
+  cpu_threads: 4
+  cpu_interop_threads: 1
+  opencv_threads: 1
+  channels_last: false
 
 video:
   input: videos/few_persons.mp4

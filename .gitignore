@@ -33,7 +33,6 @@ pretrained_weights/
 outputs/
 runs/
 logs/
-configs/cameras/
 
 # Large/private source datasets; keep manifests and license documentation
 dataset/_incoming/

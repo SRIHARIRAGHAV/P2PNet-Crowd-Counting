@@ -1,0 +1,7 @@
+checkpoint: release/weights/p2pnet_final.pth
+device: auto
+cpu_threads: 4
+confidence_threshold: 0.50
+max_long_edge: 1024
+duplicate_suppression: false
+duplicate_distance: 8.0

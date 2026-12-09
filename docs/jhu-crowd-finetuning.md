@@ -32,11 +32,10 @@ IDs, image readability, split sizes, empty labels, finite points, and point
 bounds. The loader applies `0 <= x < image_width` and
 `0 <= y < image_height` identically to every annotation.
 
-The audited dataset is available at
-`/home/prodisyn_innovations/hari/P2PNet-Selected-Model/dataset/JHU-CROWD++/`.
-It contains 2,272 train, 500 validation, and 1,600 test images, with matching
-six-column GT files. The audit found 255 train, 74 validation, and 161 test
-out-of-bounds points. Training and validation default to
+The audited dataset is expected under `dataset/JHU-CROWD++/`. It contains
+2,272 train, 500 validation, and 1,600 test images, with matching six-column
+GT files. The audit found 255 train, 74 validation, and 161 test out-of-bounds
+points. Training and validation default to
 `--annotation-policy exclude_out_of_bounds`: each invalid point is excluded,
 valid points are retained, and no image is dropped. Empty annotation files
 and images whose points are all excluded remain samples. Validation MAE/RMSE

@@ -133,6 +133,11 @@ class RunMonitorTests(unittest.TestCase):
 
         self.assertEqual(config["monitoring"]["report_interval"], 5.0)
         self.assertEqual(config["inference"]["frame_skip"], 1)
+        self.assertEqual(config["inference"]["max_long_edge"], 1024)
+        self.assertEqual(config["inference"]["cpu_threads"], 2)
+        self.assertEqual(config["inference"]["cpu_interop_threads"], 1)
+        self.assertEqual(config["inference"]["opencv_threads"], 1)
+        self.assertFalse(config["inference"]["channels_last"])
         self.assertEqual(
             [camera["camera_id"] for camera in config["cameras"]],
             ["Camera 1", "Camera 2"],
@@ -203,7 +208,16 @@ class RunMonitorTests(unittest.TestCase):
         ) as model_loader, mock.patch.object(
             predict_video,
             "run_interactive_cameras",
-        ) as application:
+        ) as application, mock.patch.object(
+            predict_video.torch,
+            "set_num_threads",
+        ), mock.patch.object(
+            predict_video.torch,
+            "set_num_interop_threads",
+        ), mock.patch.object(
+            predict_video.cv2,
+            "setNumThreads",
+        ):
             run_monitor.main([
                 "--config",
                 str(path),

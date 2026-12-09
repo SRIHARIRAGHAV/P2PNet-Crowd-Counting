@@ -31,6 +31,17 @@ IMAGE_MEAN = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1)
 IMAGE_STD = torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1)
 
 
+def resize_dimensions(width, height, max_long_edge):
+    if width < 1 or height < 1:
+        raise ValueError("Image dimensions must be positive.")
+    if max_long_edge < 32:
+        raise ValueError("Maximum image edge must be at least 32 pixels.")
+    scale = min(1.0, float(max_long_edge) / max(width, height))
+    resized_width = max(32, int(width * scale) // 32 * 32)
+    resized_height = max(32, int(height * scale) // 32 * 32)
+    return resized_width, resized_height
+
+
 def image_tensor(image):
     array = np.asarray(image, dtype=np.float32).transpose((2, 0, 1))
     tensor = torch.from_numpy(array).div_(255.0)
@@ -65,6 +76,18 @@ def parse_args():
         help="PyTorch CPU intra-op threads; 0 preserves PyTorch's default.",
     )
     parser.add_argument(
+        "--interop-threads",
+        type=int,
+        default=1,
+        help="PyTorch inter-op threads; 1 is suitable for single-frame inference.",
+    )
+    parser.add_argument(
+        "--opencv-threads",
+        type=int,
+        default=0,
+        help="OpenCV threads; 0 preserves OpenCV's default.",
+    )
+    parser.add_argument(
         "--device",
         choices=("auto", "cpu", "cuda", "cuda:0"),
         default="auto",
@@ -91,12 +114,14 @@ def main():
     if not image_paths:
         raise FileNotFoundError("No supported image frames found in {}".format(args.frames_dir))
 
-    if args.threads < 0:
-        raise ValueError("--threads cannot be negative.")
+    if args.threads < 0 or args.interop_threads < 1 or args.opencv_threads < 0:
+        raise ValueError("Thread counts must be non-negative; inter-op threads must be positive.")
 
     if args.threads:
         torch.set_num_threads(args.threads)
-    torch.set_num_interop_threads(1)
+    torch.set_num_interop_threads(args.interop_threads)
+    if args.opencv_threads:
+        cv2.setNumThreads(args.opencv_threads)
     device = resolve_device(args.device)
     print("Selected inference device: {}".format(device))
     model = build_model(SimpleNamespace(backbone="vgg16_bn", row=2, line=2), training=False)
@@ -128,11 +153,11 @@ def main():
             with Image.open(str(path)) as opened:
                 original = opened.convert("RGB")
             original_width, original_height = original.size
-            scale = min(1.0, float(args.max_long_edge) / max(original.size))
-            resized_width = max(128, int(original_width * scale))
-            resized_height = max(128, int(original_height * scale))
-            resized_width = max(128, (resized_width // 128) * 128)
-            resized_height = max(128, (resized_height // 128) * 128)
+            resized_width, resized_height = resize_dimensions(
+                original_width,
+                original_height,
+                args.max_long_edge,
+            )
             if original.size != (resized_width, resized_height):
                 prepared = original.resize((resized_width, resized_height), Image.BILINEAR)
             else:

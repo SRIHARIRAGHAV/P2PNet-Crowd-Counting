@@ -84,6 +84,14 @@ def _run_video(config):
         str(config["inference"]["threshold"]),
         "--frame-skip",
         str(config["inference"]["frame_skip"]),
+        "--max-long-edge",
+        str(config["inference"]["max_long_edge"]),
+        "--threads",
+        str(config["inference"]["cpu_threads"]),
+        "--interop-threads",
+        str(config["inference"]["cpu_interop_threads"]),
+        "--opencv-threads",
+        str(config["inference"]["opencv_threads"]),
         "--report-interval",
         str(config["monitoring"]["report_interval"]),
         "--output",
@@ -92,6 +100,11 @@ def _run_video(config):
         str(video["csv_output"]),
         "--overwrite",
     ]
+    if (
+        config["model"]["device"].type == "cpu"
+        and config["inference"]["channels_last"]
+    ):
+        argv.append("--channels-last")
     if not video["display"]:
         argv.append("--no-display")
     if not video["save_video"]:

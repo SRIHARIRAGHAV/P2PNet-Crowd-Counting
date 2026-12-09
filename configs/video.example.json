@@ -3,6 +3,8 @@
   "input": "dataset/video/park_video.mp4",
   "checkpoint": "original_repo/weights/SHTechA.pth",
   "device": "auto",
+  "backend": "pytorch",
+  "onnx_model": "outputs/onnx/p2pnet_best_mae.onnx",
   "threshold": 0.5,
   "max_long_edge": 1024,
   "threads": 0,

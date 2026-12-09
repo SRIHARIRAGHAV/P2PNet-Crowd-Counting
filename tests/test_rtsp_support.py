@@ -110,10 +110,10 @@ class RtspSupportTests(unittest.TestCase):
             resources["memory_mb"],
         )
 
-    def test_default_threads_preserve_torch_default_and_video_skip_is_allowed(self):
+    def test_default_cpu_threads_and_video_skip_are_configurable(self):
         args = parse_args(["--device", "cpu", "--frame-skip", "2"])
 
-        self.assertEqual(args.threads, 0)
+        self.assertEqual(args.threads, 2)
         self.assertEqual(args.frame_skip, 2)
         self.assertEqual(args.marker_radius, 2)
 
@@ -244,7 +244,7 @@ class RtspSupportTests(unittest.TestCase):
                     [[[0.0, 5.0]]], device=samples.device, dtype=samples.dtype
                 )
                 points = torch.tensor(
-                    [[[64.0, 64.0]]], device=samples.device, dtype=samples.dtype
+                    [[[64.0, 32.0]]], device=samples.device, dtype=samples.dtype
                 )
                 return {"pred_logits": logits, "pred_points": points}
 
@@ -260,6 +260,62 @@ class RtspSupportTests(unittest.TestCase):
         self.assertGreaterEqual(inference_ms, 0)
         self.assertGreaterEqual(preprocessing_ms, 0)
         self.assertGreaterEqual(postprocessing_ms, 0)
+
+    def test_prepare_and_infer_times_model_forward_separately_from_postprocessing(self):
+        class FixedPointModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.anchor = torch.nn.Parameter(torch.zeros(1))
+
+            def forward(self, samples):
+                time.sleep(0.02)
+                return {
+                    "pred_logits": torch.tensor(
+                        [[[0.0, 5.0]]],
+                        device=samples.device,
+                        dtype=samples.dtype,
+                    ),
+                    "pred_points": torch.tensor(
+                        [[[64.0, 16.0]]],
+                        device=samples.device,
+                        dtype=samples.dtype,
+                    ),
+                }
+
+        class SlowPostprocessor:
+            last_tracking_ms = 0.0
+
+            def process(self, points, _scores, *_dimensions):
+                time.sleep(0.06)
+                return {"points": points}
+
+        timings = {}
+        _, inference_ms, _, postprocessing_ms = prepare_and_infer(
+            np.zeros((128, 256, 3), dtype=np.uint8),
+            FixedPointModel().eval(),
+            threshold=0.5,
+            max_long_edge=128,
+            postprocessor=SlowPostprocessor(),
+            stage_timings=timings,
+        )
+
+        self.assertLess(inference_ms, postprocessing_ms)
+        self.assertEqual(timings["tracking_ms"], 0.0)
+        self.assertGreater(timings["model_postprocessing_ms"], inference_ms)
+
+    def test_inference_resize_preserves_aspect_ratio_and_stride_alignment(self):
+        from inference.run_frames import resize_dimensions
+
+        resized_width, resized_height = resize_dimensions(3840, 2160, 1024)
+
+        self.assertEqual((resized_width, resized_height), (1024, 576))
+        self.assertEqual(resized_width % 32, 0)
+        self.assertEqual(resized_height % 32, 0)
+        self.assertAlmostEqual(
+            resized_width / resized_height,
+            3840 / 2160,
+            places=3,
+        )
 
     def test_existing_rtsp_results_get_unique_paths_without_overwriting(self):
         with tempfile.TemporaryDirectory() as temp_dir:

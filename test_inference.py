@@ -232,13 +232,13 @@ def _run_live_frames(frame_source, model, args, camera_name, rtsp_reader=None):
 
 def _run_usb_camera(model, args):
     try:
-        capture = cv2.VideoCapture(0)
+        capture = cv2.VideoCapture(1)
     except cv2.error as error:
-        raise RuntimeError("Could not initialize USB camera index 0.") from error
+        raise RuntimeError("Could not initialize USB camera index 1.") from error
     if not capture.isOpened():
         capture.release()
         raise RuntimeError(
-            "Could not open USB camera index 0. Check the camera connection, "
+            "Could not open USB camera index 1. Check the camera connection, "
             "permissions, and whether another application is using it."
         )
     _run_live_frames(capture, model, args, "USB camera")

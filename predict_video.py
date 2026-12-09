@@ -31,7 +31,9 @@ LIVE_WINDOW_NAME = "P2PNet Live Crowd Monitoring"
 sys.path.insert(0, str(REPOSITORY))
 
 from inference.device import resolve_device
-from inference.run_frames import image_tensor
+from inference.run_frames import image_tensor, resize_dimensions
+from inference.onnx_backend import OnnxRuntimeModel
+from inference.postprocessing import DetectionPostProcessor
 from inference.performance import (
     ProcessResourceMonitor,
     RollingPerformance,
@@ -108,7 +110,32 @@ def parse_args(argv=None):
         default="auto",
         help="Inference device (default: CUDA when available, otherwise CPU).",
     )
+    parser.add_argument(
+        "--backend",
+        choices=("pytorch", "onnx"),
+        default="pytorch",
+        help="Inference backend; ONNX uses the exported fixed-resolution CPU model.",
+    )
+    parser.add_argument(
+        "--onnx-model",
+        type=Path,
+        default=MODEL_ROOT / "outputs" / "onnx" / "p2pnet_best_mae.onnx",
+        help="ONNX model used when --backend onnx is selected.",
+    )
     parser.add_argument("--threshold", type=float, default=0.5)
+    parser.add_argument("--confidence-threshold", type=float)
+    parser.add_argument("--no-duplicate-suppression", action="store_true")
+    parser.add_argument("--duplicate-distance", type=float, default=8.0)
+    parser.add_argument("--edge-margin", type=int, default=0)
+    parser.add_argument("--perspective-suppression", action="store_true")
+    parser.add_argument("--track-max-distance", type=float, default=25.0)
+    parser.add_argument("--track-max-missed", type=int, default=5)
+    parser.add_argument("--temporal-confirmation", type=int, default=2)
+    parser.add_argument("--temporal-window", type=int, default=3)
+    parser.add_argument("--coordinate-alpha", type=float, default=0.6)
+    parser.add_argument("--no-temporal-tracking", action="store_true")
+    parser.add_argument("--no-count-smoothing", action="store_true")
+    parser.add_argument("--count-ema-alpha", type=float, default=0.3)
     parser.add_argument(
         "--marker-radius",
         type=int,
@@ -119,8 +146,15 @@ def parse_args(argv=None):
     parser.add_argument(
         "--threads",
         type=int,
+        default=2,
+        help="CPU intra-op threads for PyTorch and ONNX Runtime (default: 2).",
+    )
+    parser.add_argument("--interop-threads", type=int, default=1)
+    parser.add_argument(
+        "--opencv-threads",
+        type=int,
         default=0,
-        help="PyTorch CPU intra-op threads; 0 preserves PyTorch's default.",
+        help="OpenCV threads; 0 preserves OpenCV's current setting.",
     )
     parser.add_argument(
         "--channels-last",
@@ -206,6 +240,10 @@ def parse_args(argv=None):
         "no_display",
         "overwrite",
         "channels_last",
+        "no_duplicate_suppression",
+        "perspective_suppression",
+        "no_temporal_tracking",
+        "no_count_smoothing",
         "hide_zone_overlay",
         "interactive_zones",
         "no_save_video",
@@ -247,7 +285,10 @@ def parse_args(argv=None):
             )
         defaults[key] = value
     parser.set_defaults(**defaults)
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.backend == "onnx" and args.channels_last:
+        parser.error("--channels-last cannot be used with the ONNX backend.")
+    return args
 
 
 def status_for_count(count, low_max_count, moderate_max_count):
@@ -344,10 +385,30 @@ def timestamp_for_frame(frame_index, fps):
 
 
 def valid_prediction_points(outputs, threshold, original_size, resized_size):
+    points, scores = valid_prediction_points_and_scores(
+        outputs,
+        threshold,
+        original_size,
+        resized_size,
+    )
+    return points
+
+
+def valid_prediction_points_and_scores(
+    outputs,
+    threshold,
+    original_size,
+    resized_size,
+):
     scores = torch.softmax(outputs["pred_logits"], dim=-1)[0, :, 1]
-    points = outputs["pred_points"][0][scores > threshold].detach().cpu().numpy()
+    valid_scores = scores[scores >= threshold]
+    points = outputs["pred_points"][0][scores >= threshold].detach().cpu().numpy()
+    confidences = valid_scores.detach().cpu().numpy()
     if points.size == 0:
-        return np.empty((0, 2), dtype=np.float32)
+        return (
+            np.empty((0, 2), dtype=np.float32),
+            np.empty((0,), dtype=np.float32),
+        )
 
     original_width, original_height = original_size
     resized_width, resized_height = resized_size
@@ -361,7 +422,7 @@ def valid_prediction_points(outputs, threshold, original_size, resized_size):
         & (points[:, 1] >= 0)
         & (points[:, 1] < original_height)
     )
-    return points[valid]
+    return points[valid], confidences[valid]
 
 
 def device_summary(device):
@@ -411,7 +472,7 @@ def print_device_summary(device):
         print("GPU: unavailable (CPU inference); GPU memory: unavailable")
 
 
-def print_runtime_summary(checkpoint_path, device):
+def print_runtime_summary(checkpoint_path, device, args=None):
     cuda_runtime = torch.version.cuda if torch.cuda.is_available() else None
     print(f"Python version: {sys.version.split()[0]}")
     print(f"PyTorch version: {torch.__version__}")
@@ -426,17 +487,25 @@ def print_runtime_summary(checkpoint_path, device):
         print("GPU device: unavailable")
     print(f"Selected inference device: {device}")
     print(f"Checkpoint path: {checkpoint_path}")
+    if args is not None:
+        print(
+            "Post-processing: "
+            f"confidence={getattr(args, 'confidence_threshold', None) or args.threshold}, "
+            f"frame_skip={args.frame_skip}, "
+            f"max_long_edge={args.max_long_edge}, "
+            f"intra_threads={args.threads}, "
+            f"interop_threads={args.interop_threads}"
+        )
 
 
-def prepare_and_infer(frame, model, threshold, max_long_edge):
-    preprocessing_started = time.perf_counter()
+def prepare_frame_tensor(frame, max_long_edge, device):
     original_rgb = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
     original_width, original_height = original_rgb.size
-    scale = min(1.0, float(max_long_edge) / max(original_rgb.size))
-    resized_width = max(128, int(original_width * scale))
-    resized_height = max(128, int(original_height * scale))
-    resized_width = max(128, (resized_width // 128) * 128)
-    resized_height = max(128, (resized_height // 128) * 128)
+    resized_width, resized_height = resize_dimensions(
+        original_width,
+        original_height,
+        max_long_edge,
+    )
     if original_rgb.size != (resized_width, resized_height):
         prepared = original_rgb.resize(
             (resized_width, resized_height),
@@ -444,11 +513,37 @@ def prepare_and_infer(frame, model, threshold, max_long_edge):
         )
     else:
         prepared = original_rgb
-
-    device = next(model.parameters()).device
     samples = image_tensor(prepared).unsqueeze(0).to(device)
-    if samples.device.type == "cpu" and next(model.parameters()).is_contiguous(
-        memory_format=torch.channels_last
+    return (
+        samples,
+        (original_width, original_height),
+        (resized_width, resized_height),
+    )
+
+
+def prepare_and_infer(
+    frame,
+    model,
+    threshold,
+    max_long_edge,
+    postprocessor=None,
+    stage_timings=None,
+):
+    preprocessing_started = time.perf_counter()
+    if isinstance(model, OnnxRuntimeModel):
+        device = model.device
+    else:
+        device = next(model.parameters()).device
+    samples, original_size, resized_size = prepare_frame_tensor(
+        frame,
+        max_long_edge,
+        device,
+    )
+    original_width, original_height = original_size
+    if (
+        not isinstance(model, OnnxRuntimeModel)
+        and samples.device.type == "cpu"
+        and next(model.parameters()).is_contiguous(memory_format=torch.channels_last)
     ):
         samples = samples.contiguous(memory_format=torch.channels_last)
     preprocessing_ms = (time.perf_counter() - preprocessing_started) * 1000.0
@@ -462,19 +557,40 @@ def prepare_and_infer(frame, model, threshold, max_long_edge):
         outputs = model(samples)
     if device.type == "cuda":
         inference_finished.record()
+    else:
+        inference_ms = (time.perf_counter() - inference_started) * 1000.0
     postprocessing_started = time.perf_counter()
-    points = valid_prediction_points(
+    points, scores = valid_prediction_points_and_scores(
         outputs,
-        threshold,
-        (original_width, original_height),
-        (resized_width, resized_height),
+        threshold if postprocessor is None else 0.0,
+        original_size,
+        resized_size,
     )
+    if postprocessor is not None:
+        result = postprocessor.process(
+            points,
+            scores,
+            original_width,
+            original_height,
+        )
+        points = result["points"]
     inference_ms = (
         inference_started.elapsed_time(inference_finished)
         if device.type == "cuda"
-        else (time.perf_counter() - inference_started) * 1000.0
+        else inference_ms
     )
     postprocessing_ms = (time.perf_counter() - postprocessing_started) * 1000.0
+    tracking_ms = (
+        postprocessor.last_tracking_ms
+        if postprocessor is not None
+        else 0.0
+    )
+    if stage_timings is not None:
+        stage_timings["model_postprocessing_ms"] = max(
+            0.0,
+            postprocessing_ms - tracking_ms,
+        )
+        stage_timings["tracking_ms"] = tracking_ms
     return points, inference_ms, preprocessing_ms, postprocessing_ms
 
 
@@ -938,6 +1054,7 @@ def draw_overlay(
     timestamp,
     status,
     marker_radius=2,
+    marker_points=None,
 ):
     height, width = frame.shape[:2]
     scale = max(0.35, min(0.65, width / 1000.0 * 0.58))
@@ -972,7 +1089,11 @@ def draw_overlay(
         )
         y += line_height
 
-    draw_head_points(frame, points, marker_radius)
+    draw_head_points(
+        frame,
+        points if marker_points is None else marker_points,
+        marker_radius,
+    )
 
 
 def draw_live_overlay(
@@ -986,6 +1107,7 @@ def draw_live_overlay(
     crowd_status,
     performance=None,
     marker_radius=2,
+    marker_points=None,
 ):
     height, width = frame.shape[:2]
     scale = max(0.35, min(0.65, width / 1000.0 * 0.58))
@@ -1080,10 +1202,96 @@ def draw_live_overlay(
             cv2.LINE_AA,
         )
         y += line_height
-    draw_head_points(frame, points, marker_radius)
+    draw_head_points(
+        frame,
+        points if marker_points is None else marker_points,
+        marker_radius,
+    )
 
 
-def load_model(checkpoint_path, device, output_fn=print):
+def build_postprocessor(args):
+    config_path = MODEL_ROOT / "configs" / "postprocessing_cpu.yaml"
+    config = {}
+    if config_path.is_file():
+        import yaml
+
+        with config_path.open("r", encoding="utf-8") as config_file:
+            loaded = yaml.safe_load(config_file) or {}
+        if not isinstance(loaded, dict):
+            raise ValueError(f"Post-processing configuration must be a mapping: {config_path}")
+        config.update(loaded.get("postprocessing", {}))
+        performance = loaded.get("performance", {})
+        if args.frame_skip == 1 and "frame_skip" in performance:
+            args.frame_skip = int(performance["frame_skip"])
+        if args.max_long_edge == 1024 and "inference_width" in performance:
+            args.max_long_edge = int(performance["inference_width"])
+
+    confidence_threshold = (
+        args.confidence_threshold
+        if args.confidence_threshold is not None
+        else args.threshold
+    )
+    config.update({
+        "confidence_threshold": confidence_threshold,
+        "duplicate_suppression": (
+            not args.no_duplicate_suppression
+            if "duplicate_suppression" not in config
+            else bool(config["duplicate_suppression"])
+            and not args.no_duplicate_suppression
+        ),
+        "duplicate_distance": args.duplicate_distance,
+        "edge_margin": args.edge_margin,
+        "perspective_suppression": args.perspective_suppression,
+        "temporal_tracking": (
+            not args.no_temporal_tracking
+            if "temporal_tracking" not in config
+            else bool(config["temporal_tracking"])
+            and not args.no_temporal_tracking
+        ),
+        "temporal_confirmation": args.temporal_confirmation,
+        "temporal_window": args.temporal_window,
+        "coordinate_alpha": args.coordinate_alpha,
+        "track_max_distance": args.track_max_distance,
+        "track_max_missed": args.track_max_missed,
+        "count_smoothing": (
+            not args.no_count_smoothing
+            if "count_smoothing" not in config
+            else bool(config["count_smoothing"])
+            and not args.no_count_smoothing
+        ),
+        "count_ema_alpha": args.count_ema_alpha,
+    })
+    return DetectionPostProcessor(config)
+
+
+def load_model(
+    checkpoint_path,
+    device,
+    output_fn=print,
+    backend="pytorch",
+    onnx_model_path=None,
+    threads=2,
+):
+    if backend == "onnx":
+        if device.type != "cpu":
+            raise ValueError("The ONNX Runtime backend currently supports CPU only.")
+        if onnx_model_path is None:
+            onnx_model_path = (
+                MODEL_ROOT / "outputs" / "onnx" / "p2pnet_best_mae.onnx"
+            )
+        model = OnnxRuntimeModel(
+            onnx_model_path,
+            checkpoint_path,
+            threads=threads,
+        )
+        output_fn(
+            "ONNX Runtime loading status: CPUExecutionProvider, "
+            f"intra-op threads={threads}, graph optimizations=all"
+        )
+        return model
+    if backend != "pytorch":
+        raise ValueError(f"Unsupported inference backend: {backend}")
+
     model_args = SimpleNamespace(backbone="vgg16_bn", row=2, line=2)
     model = build_model(model_args, training=False)
     try:
@@ -1262,6 +1470,8 @@ def run_rtsp(args, model, source, capture_factory=None):
     last_frame = None
     last_frame_number = 0
     last_points = np.empty((0, 2), dtype=np.float32)
+    last_tracked_points = np.empty((0, 2), dtype=np.float32)
+    last_tracker_sequence = 0
     last_timestamp = "--"
     last_inference_ms = 0.0
     last_preprocessing_ms = 0.0
@@ -1270,6 +1480,7 @@ def run_rtsp(args, model, source, capture_factory=None):
     last_display_ms = 0.0
     last_end_to_end_latency_ms = 0.0
     last_performance = rolling_performance.snapshot()
+    postprocessor = getattr(args, "postprocessor", None)
     last_camera_status = "CONNECTING"
     zone_config = getattr(args, "zone_config", None)
     zone_aggregator = None
@@ -1364,8 +1575,26 @@ def run_rtsp(args, model, source, capture_factory=None):
 
                     selected = (
                         frame is not None
+                        and sequence > last_tracker_sequence
                         and (sequence - 1) % args.frame_skip == 0
                     )
+                    if frame is not None and sequence > last_tracker_sequence:
+                        skipped_sequences = sequence - last_tracker_sequence
+                        if selected:
+                            if postprocessor is not None and skipped_sequences > 1:
+                                postprocessor.advance(skipped_sequences - 1)
+                        else:
+                            last_tracked_points = (
+                                postprocessor.advance(skipped_sequences)
+                                if postprocessor is not None
+                                else last_points
+                            )
+                            last_frame = frame.copy()
+                            last_frame_number = sequence
+                            last_timestamp = datetime.fromtimestamp(
+                                captured_at
+                            ).astimezone().isoformat(timespec="milliseconds")
+                        last_tracker_sequence = sequence
                     if selected:
                         processing_started = time.perf_counter()
                         if zone_config is not None and zone_checked_size != frame.shape[:2]:
@@ -1393,6 +1622,12 @@ def run_rtsp(args, model, source, capture_factory=None):
                             model,
                             args.threshold,
                             args.max_long_edge,
+                            getattr(args, "postprocessor", None),
+                        )
+                        last_tracked_points = getattr(
+                            postprocessor,
+                            "tracked_points",
+                            last_points,
                         )
                         last_end_to_end_latency_ms = max(
                             0.0,
@@ -1472,6 +1707,7 @@ def run_rtsp(args, model, source, capture_factory=None):
                                 "end_to_end_latency_ms": last_end_to_end_latency_ms,
                             },
                             marker_radius=getattr(args, "marker_radius", 2),
+                            marker_points=last_tracked_points,
                         )
                         if zone_config is not None and not getattr(args, "hide_zone_overlay", False):
                             draw_zone_overlay(
@@ -1610,6 +1846,10 @@ def run_rtsp(args, model, source, capture_factory=None):
                             last_points,
                             display_transform,
                         )
+                        display_tracked_points = map_points_to_display(
+                            last_tracked_points,
+                            display_transform,
+                        )
                         draw_live_overlay(
                             display_frame,
                             display_points,
@@ -1637,6 +1877,7 @@ def run_rtsp(args, model, source, capture_factory=None):
                                 "end_to_end_latency_ms": last_end_to_end_latency_ms,
                             },
                             marker_radius=getattr(args, "marker_radius", 2),
+                            marker_points=display_tracked_points,
                         )
                         if zone_config is not None and not getattr(args, "hide_zone_overlay", False):
                             draw_zone_overlay(
@@ -1920,6 +2161,9 @@ def monitor_selected_zone(
     checked_frame_size = None
     interrupted = False
     display_window_created = False
+    postprocessor = getattr(args, "postprocessor", None)
+    last_tracker_sequence = last_sequence
+    last_overlay_counts = None
 
     output_fn(f"\nCamera No    : {args.camera_id}")
     output_fn(f"Selected Zone: Zone {zone_index + 1} - {zone['name']}")
@@ -1948,10 +2192,19 @@ def monitor_selected_zone(
                 last_status = camera_status
 
             prediction_updated = False
-            if (
-                frame is not None
-                and (sequence - 1) % args.frame_skip == 0
-            ):
+            if frame is not None and sequence > last_tracker_sequence:
+                sequence_gap = sequence - last_tracker_sequence
+                should_infer = (sequence - 1) % args.frame_skip == 0
+                if should_infer:
+                    if postprocessor is not None and sequence_gap > 1:
+                        postprocessor.advance(sequence_gap - 1)
+                elif postprocessor is not None:
+                    postprocessor.advance(sequence_gap)
+                last_tracker_sequence = sequence
+
+            if frame is not None and sequence == last_tracker_sequence and (
+                sequence - 1
+            ) % args.frame_skip == 0:
                 if checked_frame_size != frame.shape[:2]:
                     warn_if_camera_frame_changed(zone_config, frame)
                     checked_frame_size = frame.shape[:2]
@@ -1960,6 +2213,12 @@ def monitor_selected_zone(
                     model,
                     args.threshold,
                     args.max_long_edge,
+                    postprocessor,
+                )
+                tracked_points = getattr(
+                    postprocessor,
+                    "tracked_points",
+                    points,
                 )
                 counts = zone_assigner.assign(
                     points,
@@ -1967,27 +2226,28 @@ def monitor_selected_zone(
                     frame.shape[0],
                     frame=frame,
                 )
+                if show_video:
+                    last_overlay_counts = overlay_assigner.assign(
+                        points,
+                        frame.shape[1],
+                        frame.shape[0],
+                        frame=frame,
+                    )
                 last_prediction = (sequence, counts[zone["name"]])
                 prediction_updated = True
                 if show_video:
                     display_frame = frame.copy()
                     draw_head_points(
                         display_frame,
-                        points,
+                        tracked_points,
                         marker_radius=getattr(args, "marker_radius", 2),
-                    )
-                    overlay_counts = overlay_assigner.assign(
-                        points,
-                        frame.shape[1],
-                        frame.shape[0],
-                        frame=frame,
                     )
                     draw_zone_overlay(
                         display_frame,
                         zone_config,
                         {
-                            "zone_counts": overlay_counts,
-                            "total": sum(overlay_counts.values()),
+                            "zone_counts": last_overlay_counts,
+                            "total": sum(last_overlay_counts.values()),
                         },
                         None,
                         0,
@@ -1998,6 +2258,35 @@ def monitor_selected_zone(
                     cv2.imshow(LIVE_WINDOW_NAME, display_frame)
                     if cv2.waitKey(1) & 0xFF == ord("q"):
                         return last_sequence, True
+            elif frame is not None and show_video:
+                tracked_points = getattr(
+                    postprocessor,
+                    "tracked_points",
+                    np.empty((0, 2), dtype=np.float32),
+                )
+                display_frame = frame.copy()
+                draw_head_points(
+                    display_frame,
+                    tracked_points,
+                    marker_radius=getattr(args, "marker_radius", 2),
+                )
+                if last_overlay_counts is not None:
+                    draw_zone_overlay(
+                        display_frame,
+                        zone_config,
+                        {
+                            "zone_counts": last_overlay_counts,
+                            "total": sum(last_overlay_counts.values()),
+                        },
+                        None,
+                        0,
+                    )
+                if not display_window_created:
+                    cv2.namedWindow(LIVE_WINDOW_NAME, cv2.WINDOW_NORMAL)
+                    display_window_created = True
+                cv2.imshow(LIVE_WINDOW_NAME, display_frame)
+                if cv2.waitKey(1) & 0xFF == ord("q"):
+                    return last_sequence, True
 
             current_time = clock()
             if prediction_updated:
@@ -2350,7 +2639,10 @@ def render_camera_dashboard(
                 display_frame,
                 camera.get("zone_config"),
             )
-            points = monitor.get("last_points")
+            points = monitor.get(
+                "tracked_points",
+                monitor.get("last_points"),
+            )
             if points is not None:
                 draw_head_points(
                     display_frame,
@@ -2404,6 +2696,7 @@ def monitor_cameras_for_zone(
 
     monitors = []
     camera_ids = set()
+    base_postprocessor = getattr(args, "postprocessor", None)
     for camera in cameras:
         camera_id = camera["camera_id"]
         if camera_id in camera_ids:
@@ -2436,6 +2729,13 @@ def monitor_cameras_for_zone(
             "last_prediction": None,
             "last_prediction_at": None,
             "last_points": None,
+            "tracked_points": np.empty((0, 2), dtype=np.float32),
+            "postprocessor": (
+                base_postprocessor.clone()
+                if base_postprocessor is not None
+                else None
+            ),
+            "tracker_sequence": camera.get("sequence", 0),
             "inference_ms": None,
             "inference_error": None,
             "latest_frame": None,
@@ -2512,8 +2812,23 @@ def monitor_cameras_for_zone(
                 ):
                     continue
                 monitor["last_inference_sequence"] = sequence
+                sequence_gap = max(
+                    1,
+                    sequence - monitor["tracker_sequence"],
+                )
                 if (sequence - 1) % args.frame_skip != 0:
+                    if monitor["postprocessor"] is not None:
+                        monitor["tracked_points"] = (
+                            monitor["postprocessor"].advance(sequence_gap)
+                        )
+                    monitor["tracker_sequence"] = sequence
                     continue
+                if (
+                    monitor["postprocessor"] is not None
+                    and sequence_gap > 1
+                ):
+                    monitor["postprocessor"].advance(sequence_gap - 1)
+                monitor["tracker_sequence"] = sequence
                 if monitor["checked_frame_size"] != frame.shape[:2]:
                     warn_if_camera_frame_changed(monitor["zone_config"], frame)
                     monitor["checked_frame_size"] = frame.shape[:2]
@@ -2523,6 +2838,12 @@ def monitor_cameras_for_zone(
                         model,
                         args.threshold,
                         args.max_long_edge,
+                        monitor["postprocessor"],
+                    )
+                    monitor["tracked_points"] = getattr(
+                        monitor["postprocessor"],
+                        "tracked_points",
+                        points,
                     )
                     counts = monitor["assigner"].assign(
                         points,
@@ -2922,9 +3243,32 @@ def run_interactive_rtsp(
 
 
 def main(argv=None):
-    args = parse_args(argv)
+    args = parse_args() if argv is None else parse_args(argv)
     if not 0.0 <= args.threshold <= 1.0:
         raise ValueError("--threshold must be between 0 and 1.")
+    if args.confidence_threshold is not None and not (
+        0.0 <= args.confidence_threshold <= 1.0
+        and math.isfinite(args.confidence_threshold)
+    ):
+        raise ValueError("--confidence-threshold must be finite and between 0 and 1.")
+    if args.duplicate_distance < 0:
+        raise ValueError("--duplicate-distance cannot be negative.")
+    if args.edge_margin < 0:
+        raise ValueError("--edge-margin cannot be negative.")
+    if args.track_max_distance < 0:
+        raise ValueError("--track-max-distance cannot be negative.")
+    if args.track_max_missed < 0:
+        raise ValueError("--track-max-missed cannot be negative.")
+    if args.temporal_confirmation < 1 or args.temporal_confirmation > args.temporal_window:
+        raise ValueError("--temporal-confirmation must be within 1..temporal-window.")
+    if not 0 < args.coordinate_alpha <= 1:
+        raise ValueError("--coordinate-alpha must be in (0, 1].")
+    if not 0 < args.count_ema_alpha <= 1:
+        raise ValueError("--count-ema-alpha must be in (0, 1].")
+    if args.interop_threads < 1:
+        raise ValueError("--interop-threads must be at least 1.")
+    if args.opencv_threads < 0:
+        raise ValueError("--opencv-threads cannot be negative.")
     if not 1 <= args.marker_radius <= 10:
         raise ValueError("--marker-radius must be between 1 and 10.")
     if args.max_long_edge < 128:
@@ -3007,11 +3351,21 @@ def main(argv=None):
             )
         if not args.no_display and not args.interactive_zones:
             validate_display_environment()
+        args.postprocessor = build_postprocessor(args)
         if args.threads:
             torch.set_num_threads(args.threads)
-        torch.set_num_interop_threads(1)
-        print_runtime_summary(checkpoint_path, device)
-        model = load_model(checkpoint_path, device)
+        torch.set_num_interop_threads(args.interop_threads)
+        if args.opencv_threads:
+            cv2.setNumThreads(args.opencv_threads)
+        print_runtime_summary(checkpoint_path, device, args)
+        model = load_model(
+            checkpoint_path,
+            device,
+            print,
+            args.backend,
+            args.onnx_model,
+            args.threads,
+        )
         if args.channels_last:
             if device.type != "cpu":
                 raise ValueError("--channels-last is only supported for CPU inference.")
@@ -3083,11 +3437,21 @@ def main(argv=None):
         f"{summary_path.stem}.{temporary_tag}{summary_path.suffix}"
     )
 
+    args.postprocessor = build_postprocessor(args)
     if args.threads:
         torch.set_num_threads(args.threads)
-    torch.set_num_interop_threads(1)
-    print_runtime_summary(checkpoint_path, device)
-    model = load_model(checkpoint_path, device)
+    torch.set_num_interop_threads(args.interop_threads)
+    if args.opencv_threads:
+        cv2.setNumThreads(args.opencv_threads)
+    print_runtime_summary(checkpoint_path, device, args)
+    model = load_model(
+        checkpoint_path,
+        device,
+        print,
+        args.backend,
+        args.onnx_model,
+        args.threads,
+    )
     if args.channels_last:
         if device.type != "cpu":
             raise ValueError("--channels-last is only supported for CPU inference.")
@@ -3251,6 +3615,13 @@ def main(argv=None):
                     else:
                         zone_publication = None
                     if frame_index % args.frame_skip:
+                        skipped_points = args.postprocessor.advance()
+                        if len(skipped_points):
+                            draw_head_points(
+                                frame,
+                                skipped_points,
+                                marker_radius=args.marker_radius,
+                            )
                         if zone_config is not None and not getattr(args, "hide_zone_overlay", False):
                             draw_zone_overlay(
                                 frame,
@@ -3286,6 +3657,12 @@ def main(argv=None):
                         model,
                         args.threshold,
                         args.max_long_edge,
+                        getattr(args, "postprocessor", None),
+                    )
+                    tracked_points = getattr(
+                        args.postprocessor,
+                        "tracked_points",
+                        points,
                     )
                     count = len(points)
                     zone_counts = None
@@ -3309,6 +3686,7 @@ def main(argv=None):
                         timestamp,
                         status,
                         marker_radius=args.marker_radius,
+                        marker_points=tracked_points,
                     )
                     if zone_config is not None and not getattr(args, "hide_zone_overlay", False):
                         draw_zone_overlay(

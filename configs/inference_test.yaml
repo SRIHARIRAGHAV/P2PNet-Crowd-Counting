@@ -1,14 +1,14 @@
 recorded_videos:
-  - 'C:\SA_CC\Crowd_Counting_Module\P2PNet\dataset\video\low crowd 1.mp4'
-  - 'C:\SA_CC\Crowd_Counting_Module\P2PNet\dataset\video\low crowd.mp4'
-  - 'C:\SA_CC\Crowd_Counting_Module\P2PNet\dataset\video\One person.mp4'
-  - 'C:\SA_CC\Crowd_Counting_Module\P2PNet\dataset\video\park_video.mp4'
-  - 'C:\SA_CC\Crowd_Counting_Module\P2PNet\dataset\video\video3.mp4'
-  - 'C:\SA_CC\Crowd_Counting_Module\P2PNet\dataset\video\video6.mp4'
-  - 'C:\SA_CC\Crowd_Counting_Module\P2PNet\dataset\video\video15.mp4'
-  - 'C:\SA_CC\Crowd_Counting_Module\P2PNet\dataset\video\crowd_1.mp4'
-  - 'C:\SA_CC\Crowd_Counting_Module\P2PNet\dataset\video\crowd_2.mp4'
-  - 'C:\SA_CC\Crowd_Counting_Module\P2PNet\dataset\video\Dense crowd.mp4'
-  - 'C:\SA_CC\Crowd_Counting_Module\P2PNet\dataset\video\few_persons.mp4'
+  - 'dataset/video/low crowd 1.mp4'
+  - 'dataset/video/low crowd.mp4'
+  - 'dataset/video/One person.mp4'
+  - 'dataset/video/park_video.mp4'
+  - 'dataset/video/video3.mp4'
+  - 'dataset/video/video6.mp4'
+  - 'dataset/video/video15.mp4'
+  - 'dataset/video/crowd_1.mp4'
+  - 'dataset/video/crowd_2.mp4'
+  - 'dataset/video/Dense crowd.mp4'
+  - 'dataset/video/few_persons.mp4'
 
-rtsp_url: "rtsp://admin:prodisyn%40123@192.168.1.90:554/live/2/1/avm"
+rtsp_url: "${TEST_RTSP_URL}"

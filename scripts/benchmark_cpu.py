@@ -106,13 +106,9 @@ def parse_args(argv=None):
 
 
 def _resize_dimensions(width, height, max_long_edge):
-    scale = min(1.0, float(max_long_edge) / max(width, height))
-    resized_width = max(128, int(width * scale))
-    resized_height = max(128, int(height * scale))
-    return (
-        max(128, (resized_width // 128) * 128),
-        max(128, (resized_height // 128) * 128),
-    )
+    from inference.run_frames import resize_dimensions
+
+    return resize_dimensions(width, height, max_long_edge)
 
 
 def _prepare_image(frame, max_long_edge, legacy):
